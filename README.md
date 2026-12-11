@@ -148,3 +148,7 @@ fallback key.
 - No polars yet. The census only needs `isna`, `value_counts` and `min`/`max`,
   so polars support would be small.
 - Wide output tables are squeezed to fit the width, not scrolled.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

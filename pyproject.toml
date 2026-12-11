@@ -1,16 +1,38 @@
 [project]
 name = "tallynote"
 version = "0.1.0"
-description = "A terminal notebook for pandas with completion from the data itself"
+description = "A terminal notebook for pandas that completes from your data"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
-    { name = "smnpchr", email = "219505493+smnpchr@users.noreply.github.com" }
+    { name = "Simon Pecher", email = "219505493+smnpchr@users.noreply.github.com" }
 ]
 requires-python = ">=3.11"
+keywords = ["pandas", "notebook", "terminal", "tui", "textual", "dataframe", "autocompletion", "repl"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+    "Topic :: Text Editors :: Integrated Development Environments (IDE)",
+]
 dependencies = [
     "jedi>=0.20.2",
     "pandas>=3.1.2",
     "textual[syntax]>=8.2.8",
 ]
+
+[project.urls]
+Homepage = "https://github.com/smnpchr/tallynote"
+Repository = "https://github.com/smnpchr/tallynote"
+Issues = "https://github.com/smnpchr/tallynote/issues"
 
 [project.scripts]
 tallynote = "tallynote.app:main"
