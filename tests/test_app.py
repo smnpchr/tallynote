@@ -397,3 +397,23 @@ def test_f1_explains_the_call_the_cursor_is_in(nb):
         assert app.focused is area and not app.query_one("#panel").display
 
     drive(nb, script)
+
+
+def test_inside_a_call_the_border_shows_its_parameters(nb):
+    from rich.text import Text
+
+    def border(area):
+        return Text.from_markup(str(area.border_subtitle)).plain
+
+    async def script(app, pilot):
+        await pilot.press("ctrl+j")
+        assert await wait_for(pilot, lambda: app.cells()[0].count == 1)
+        await pilot.press("ctrl+n", *"orders.merge(customers, ")
+        area = app.cells()[1].area
+        assert await wait_for(pilot, lambda: "how: Type of merge" in border(area))
+        await pilot.press(*"on=")  # the signature is known now: no waiting for the kernel
+        assert "on: Column or index" in border(area)
+        await pilot.press(*'"x")')  # out of the call: no parameter hint
+        assert await wait_for(pilot, lambda: "merge(" not in border(area))
+
+    drive(nb, script)

@@ -80,7 +80,17 @@ joined.groupby("country").█
                      DataFrameGroupBy · by country · 5 groups — pandas.api.typing.DataFrameGroupBy
 ```
 
-After a dot, it is the receiver's type: what the methods on offer belong to.
+Inside a call, the border shows the call's parameters instead, the current one
+underlined, with the first sentence of its description:
+
+```
+orders.merge(customers, how="left", on=█
+            merge(right, how='inner', on=None, left_on=None, right_on=None, …)  on: Column or index level names to join on
+```
+
+The current parameter follows the commas and `name=` as you type; the signature is
+asked for once per function, until the next cell runs. After a dot, it is the
+receiver's type: what the methods on offer belong to.
 On a method name it is the method's page (`pandas.Series.str.lower`). Each
 output carries the same line, e.g. `Series · 'amount' · float64 · 5 rows · index: country`.
 A GroupBy shows its group sizes instead of `<… object at 0x…>`.
@@ -164,7 +174,8 @@ fallback key.
 | `resolve.py` | frame expression → census: live / sniffed / safe evaluation |
 | `complete.py` | context + census → completion items; Jedi for plain code |
 | `why.py` | step decomposition and hints |
-| `help.py` | kernel side: F1, the signature and docstring of an expression |
+| `help.py` | kernel side: F1 help and the signatures for parameter hints |
+| `calltip.py` | parameter hints: the call and argument at the cursor, the line to show |
 | `indent.py` | indentation for Enter, Backspace, Tab and `else:`, from incomplete code |
 | `history.py` | undo/redo of cell operations, by stable cell id |
 | `search.py`, `searchbar.py` | matching and replacing across cells; the find bar |

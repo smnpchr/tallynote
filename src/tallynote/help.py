@@ -128,3 +128,86 @@ def _jedi(text: str, namespace: dict[str, Any], line: int, column: int) -> dict[
                 "jedi": True,
             }
     return None
+
+
+# -- parameter hints: the signature of the call the cursor is in -------------------------
+
+_KINDS = {
+    inspect.Parameter.POSITIONAL_ONLY: "positional_only",
+    inspect.Parameter.POSITIONAL_OR_KEYWORD: "positional",
+    inspect.Parameter.VAR_POSITIONAL: "var_positional",
+    inspect.Parameter.KEYWORD_ONLY: "keyword_only",
+    inspect.Parameter.VAR_KEYWORD: "var_keyword",
+}
+
+
+def signatures(exprs: list[str], resolver: Any, namespace: dict[str, Any]) -> list[dict[str, Any] | None]:
+    """For each callee expression: its parameters with defaults and one-line docs, or None.
+
+    Only plain names and safe expressions are evaluated (`Resolver.evaluate`): getting the
+    signature of `orders.merge` never runs `merge`.
+    """
+    out: list[dict[str, Any] | None] = []
+    for expr in exprs:
+        try:
+            value = _evaluate(expr, resolver, namespace) if resolver is not None else namespace[expr]
+            out.append(_signature(value))
+        except Exception:  # noqa: BLE001 — unsafe, undefined, half typed, or no signature
+            out.append(None)
+    return out
+
+
+def _signature(value: Any) -> dict[str, Any] | None:
+    if not (inspect.isroutine(value) or inspect.isclass(value)):
+        return None
+    sig = inspect.signature(value)
+    docs = param_docs(inspect.getdoc(value) or "")
+    params = []
+    for p in sig.parameters.values():
+        if p.name == "self":
+            continue
+        default = None
+        if p.default is not p.empty:
+            default = repr(p.default)
+            default = default if len(default) <= 24 else default[:23] + "…"
+        doc = docs.get(p.name) or docs.get(("*" if p.kind is p.VAR_POSITIONAL else "**") + p.name, "")
+        params.append({"name": p.name, "kind": _KINDS[p.kind], "default": default, "doc": doc})
+    return {"name": getattr(value, "__name__", "") or type(value).__name__, "params": params}
+
+
+def param_docs(doc: str) -> dict[str, str]:
+    """The first sentence about each parameter, from a numpydoc `Parameters` section."""
+    lines = doc.split("\n")
+    out: dict[str, str] = {}
+    try:
+        start = next(i for i, l in enumerate(lines[:-1])
+                     if l.strip() == "Parameters" and set(lines[i + 1].strip()) == {"-"}) + 2
+    except StopIteration:
+        return out
+    names: list[str] = []
+    text: list[str] = []
+
+    def flush() -> None:
+        while text and text[0].lower().startswith("default"):
+            text.pop(0)  # `default 'inner'`: the signature shows it already
+        if names and text:
+            sentence = " ".join(text).replace("``", "`").split(". ")[0].rstrip(".")
+            sentence = sentence if len(sentence) <= 120 else sentence[:119] + "…"
+            for n in names:
+                out.setdefault(n, sentence)
+
+    for i in range(start, len(lines)):
+        line = lines[i]
+        nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+        if line.strip() and nxt and set(nxt) == {"-"}:
+            break  # the next section
+        if line and not line[0].isspace():  # `name : type`, or `a, b : type`
+            flush()
+            names = [n.strip() for n in line.split(" : ")[0].split(",")]
+            text = []
+        elif line.strip() and names and (not text or text[-1]):
+            text.append(line.strip())
+        elif not line.strip() and text:
+            text.append("")  # only the first paragraph counts
+    flush()
+    return out

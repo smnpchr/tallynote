@@ -164,6 +164,14 @@ class Service:
         return help_for(exprs if self.resolver is not None else [], self.resolver, self.kernel.namespace,
                         text, line, column)
 
+    def signatures(self, exprs: list[str], sources: list[str]) -> list[dict[str, Any] | None]:
+        """Parameter hints: the signature of each callee, innermost call first."""
+        from .help import signatures
+
+        if self.resolver is not None:
+            self.resolver.sources = sources
+        return signatures(exprs, self.resolver, self.kernel.namespace)
+
     def rows(self, key: Any, start: int, count: int) -> dict[str, Any] | None:
         """Another window of a cell's output table; None if the kernel no longer has it."""
         from .display import frame_window
@@ -202,6 +210,7 @@ def main(proto_in: BinaryIO, proto_out: BinaryIO) -> None:
         "inspect": service.inspect,
         "rows": service.rows,
         "help": service.help,
+        "signatures": service.signatures,
     }
     while True:
         try:

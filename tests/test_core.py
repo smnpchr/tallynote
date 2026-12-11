@@ -241,3 +241,41 @@ def test_large_frames_rank_columns_from_a_sample(monkeypatch):
     assert c.columns["b"].group == "empty"
     assert c.columns["b"].describe() == "object · ≈100% null"
     assert c.stats("c").nulls == 90 and c.stats("c").min == 1.0
+
+
+def test_call_sites_find_the_argument_at_the_cursor():
+    from tallynote.calltip import call_sites, current_param
+
+    def site(code):
+        return [(s.callee, s.index, s.keyword) for s in call_sites(code, len(code))]
+
+    assert site("orders.merge(customers, ") == [("orders.merge", 1, None)]
+    assert site('orders.merge(customers, on="cu') == [("orders.merge", 1, "on")]
+    assert site("orders.merge(f(a, b), how=") == [("orders.merge", 1, "how")]  # commas inside f(…) do not count
+    assert site("orders.merge(f(a, ") == [("f", 1, None), ("orders.merge", 0, None)]
+    assert site('df.query("a, b", ') == [("df.query", 1, None)]  # nor do commas in strings
+    assert site("x = (a + b") == [] and site("if (a") == []
+    params = [{"name": "a", "kind": "positional", "default": None},
+              {"name": "args", "kind": "var_positional", "default": None},
+              {"name": "flag", "kind": "keyword_only", "default": "False"},
+              {"name": "kw", "kind": "var_keyword", "default": None}]
+    assert current_param(params, 0, None) == 0 and current_param(params, 3, None) == 1
+    assert current_param(params, 1, "flag") == 2 and current_param(params, 1, "other") == 3
+
+
+def test_the_parameter_hint_highlights_the_current_parameter_and_fits():
+    import pandas as pd
+
+    from tallynote.calltip import format_call
+    from tallynote.help import signatures
+    from tallynote.resolve import Resolver
+
+    ns = {"pd": pd, "df": pd.DataFrame({"a": [1]})}
+    merge, read_csv = signatures(["df.merge", "pd.read_csv"], Resolver(ns), ns)
+    assert merge["params"][2]["doc"] == "Column or index level names to join on"
+    t = format_call(merge, 1, "on", 90)
+    assert len(t.plain) <= 90 and "on=None" in t.plain and "on: Column or index" in t.plain
+    highlighted = [t.plain[s.start:s.end] for s in t.spans if "underline" in str(s.style)]
+    assert highlighted == ["on=None"]
+    t = format_call(read_csv, 1, "usecols", 70)  # 50 parameters: cut around the current one
+    assert len(t.plain) <= 70 and "usecols=None" in t.plain and t.plain.startswith("read_csv(…, ")
