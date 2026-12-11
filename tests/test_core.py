@@ -279,3 +279,47 @@ def test_the_parameter_hint_highlights_the_current_parameter_and_fits():
     assert highlighted == ["on=None"]
     t = format_call(read_csv, 1, "usecols", 70)  # 50 parameters: cut around the current one
     assert len(t.plain) <= 70 and "usecols=None" in t.plain and t.plain.startswith("read_csv(…, ")
+
+
+def test_evaluation_never_runs_the_users_properties():
+    import functools
+
+    import pandas as pd
+
+    from tallynote.resolve import Resolver, Unsafe
+
+    ran = []
+
+    class Client:
+        def __init__(self):
+            self.name = "c"
+
+        @property
+        def token(self):
+            ran.append("property")
+
+        @functools.cached_property
+        def big(self):
+            ran.append("cached_property")
+
+    class Lazy:
+        def __getattr__(self, name):
+            ran.append("__getattr__")
+
+    class MyFrame(pd.DataFrame):
+        pass
+
+    r = Resolver({"client": Client(), "lazy": Lazy(), "mf": MyFrame({"a": [1]})})
+    for expr in ("client.token", "client.big", "lazy.anything"):
+        with pytest.raises(Unsafe):
+            r.evaluate(expr)
+    assert ran == []
+    assert r.evaluate("client.name") == "c"  # plain instance attributes are fine
+    assert r.evaluate("mf.shape") == (1, 1) and list(r.evaluate("mf.a")) == [1]  # pandas' own descriptors too
+
+
+def test_enter_after_a_comment_keeps_the_statements_indentation():
+    from tallynote.indent import newline_indent
+
+    assert newline_indent("    # a comment") == 4
+    assert newline_indent("      ") == 6  # a blank line keeps where the cursor is

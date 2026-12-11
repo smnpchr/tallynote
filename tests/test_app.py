@@ -395,6 +395,11 @@ def test_f1_explains_the_call_the_cursor_is_in(nb):
         assert app.focused.id == "panel"
         await pilot.press("escape")
         assert app.focused is area and not app.query_one("#panel").display
+        await pilot.press("f1", "f2")  # help, then the census in the same panel
+        assert await wait_for(pilot, lambda: "pandas.DataFrame.merge" not in panel_text(body))
+        await pilot.press("f1")  # asks for the help again, rather than scrolling the census
+        assert app.focused is area
+        assert await wait_for(pilot, lambda: "pandas.DataFrame.merge" in panel_text(body))
 
     drive(nb, script)
 

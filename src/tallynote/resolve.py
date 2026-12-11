@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import os
+import types
 from typing import Any
 
 import pandas as pd
@@ -67,6 +68,55 @@ def check_safe(node: ast.AST) -> None:
         elif isinstance(n, (ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom, ast.ListComp,
                             ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Starred)):
             raise Unsafe(type(n).__name__)
+
+
+# -- attribute access: reading an attribute can run code too --------------------------
+
+TRUSTED_MODULES = {"pandas", "numpy", "builtins", "datetime", "collections", "decimal"}
+_GUARD = "__tallynote_getattr__"
+_PLAIN = (types.FunctionType, types.BuiltinFunctionType, types.MethodDescriptorType,
+          types.WrapperDescriptorType, types.MemberDescriptorType, types.GetSetDescriptorType,
+          staticmethod, classmethod)
+
+
+def _trusted(cls: type) -> bool:
+    return (getattr(cls, "__module__", "") or "").split(".")[0] in TRUSTED_MODULES
+
+
+def _defined_in(cls: type, name: str) -> type | None:
+    return next((c for c in cls.__mro__ if name in vars(c)), None)
+
+
+def safe_getattr(obj: Any, name: str) -> Any:
+    """`getattr`, unless that would run code outside pandas, numpy and the standard library.
+
+    Hints and completion evaluate the expression at the cursor, so a property, a
+    cached_property or a `__getattr__` of the user's own classes would run just because
+    the cursor rests on it. Instance attributes and methods (not called) are fine.
+    """
+    if not isinstance(obj, (types.ModuleType, type)):
+        cls = type(obj)
+        owner = _defined_in(cls, name)
+        if owner is not None:
+            attr = vars(owner)[name]
+            if hasattr(type(attr), "__get__") and not isinstance(attr, _PLAIN) and not _trusted(owner):
+                raise Unsafe(f"{cls.__name__}.{name} runs code when read")
+        elif name not in getattr(obj, "__dict__", {}):
+            hook = _defined_in(cls, "__getattr__")
+            if hook is not None and not _trusted(hook):
+                raise Unsafe(f"{cls.__name__}.__getattr__")
+    return getattr(obj, name)
+
+
+class _GuardAttributes(ast.NodeTransformer):
+    """`a.b` → `__tallynote_getattr__(a, "b")`."""
+
+    def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
+        self.generic_visit(node)
+        if not isinstance(node.ctx, ast.Load):
+            return node
+        return ast.copy_location(
+            ast.Call(ast.Name(_GUARD, ast.Load()), [node.value, ast.Constant(node.attr)], []), node)
 
 
 def as_frame(obj: Any) -> pd.DataFrame | None:
@@ -153,8 +203,10 @@ class Resolver:
         """Evaluate a read-only expression. Large frames are cut to `limit` rows."""
         tree = ast.parse(expr, mode="eval")
         check_safe(tree)
+        tree = ast.fix_missing_locations(_GuardAttributes().visit(tree))
         ns = _LazyNamespace(self, limit)
-        result = eval(compile(tree, "<completion>", "eval"), {"pd": pd, "__builtins__": __builtins__}, ns)
+        result = eval(compile(tree, "<completion>", "eval"),
+                      {"pd": pd, "__builtins__": __builtins__, _GUARD: safe_getattr}, ns)
         self._exact = not ns.cut and not ns.sniffed
         self._label = ns.label()
         return result

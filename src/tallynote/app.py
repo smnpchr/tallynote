@@ -1383,7 +1383,6 @@ class PandasEdit(App):
             self._panel_return = area  # F1 again on the same thing: into the panel, to scroll it
             panel.focus()
             return
-        self._help_shown = exprs
         row, col = area.cursor_location
         self._ask_kernel_for_panel("help", render_help, exprs=exprs, text=area.text, line=row, column=col)
 
@@ -1412,6 +1411,7 @@ class PandasEdit(App):
         if not self.kernel.alive or self.cell_running:
             self.notify("The kernel is busy: a cell is running (F4 interrupts)" if self.kernel.alive else "No kernel")
             return
+        self._help_shown = args.get("exprs") if op == "help" else None  # F1 again scrolls only its own help
 
         async def ask() -> None:
             try:

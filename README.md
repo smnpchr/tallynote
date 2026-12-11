@@ -66,7 +66,9 @@ Where the data comes from, as shown in the list's header line:
   from those rows too.
 - **chains**: evaluated only if every call in them is a known side-effect-free
   pandas method (see `SAFE_METHODS` in `resolve.py`). `to_csv`, `apply`,
-  arbitrary functions and so on are never run by completion. Frames over 200k
+  arbitrary functions and so on are never run by completion. Nor is reading an
+  attribute that runs code outside pandas, numpy and the standard library: a
+  property, `cached_property` or `__getattr__` of your own classes. Frames over 200k
   rows are cut to their head for this.
 
 ## What is this? Types at a glance

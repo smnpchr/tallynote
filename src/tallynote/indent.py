@@ -77,9 +77,9 @@ def newline_indent(before: str) -> int:
         return base + WIDTH
     if _DEDENT_AFTER.match(statement.lstrip()) and not code.endswith("\\"):
         return max(0, base - WIDTH)
-    if not code.strip():
+    if not line.strip():
         return len(line)  # a blank line keeps the indentation the cursor is at
-    return base
+    return base  # code, or a comment: the statement's indentation
 
 
 def backspace_width(line_before_cursor: str) -> int:
