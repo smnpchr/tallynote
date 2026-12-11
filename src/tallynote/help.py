@@ -12,7 +12,7 @@ import inspect
 import sys
 from typing import Any
 
-from .display import describe
+from .display import TRUSTED_MODULES, describe, hooked
 
 DOC_LIMIT = 30_000
 
@@ -29,7 +29,7 @@ def help_for(exprs: list[str], resolver: Any, namespace: dict[str, Any], text: s
         return {
             "expr": expr,
             "title": _title(target, about),
-            "signature": signature(target) if inspect.isroutine(value) or inspect.isclass(value) else "",
+            "signature": signature(target) if _named_callable(value) else "",
             "doc": _cut(doc),
             "about": about,
         }
@@ -45,16 +45,38 @@ def _target(expr: str, resolver: Any, namespace: dict[str, Any]) -> tuple[Any, A
     """
     value = _evaluate(expr, resolver, namespace)
     about = describe(value)
+    if hooked(value):
+        return value, type(value), about  # its docs are its class's: asking it would run its code
     node = ast.parse(expr, mode="eval").body
     if isinstance(node, ast.Attribute) and not callable(value):
         owner = _evaluate(ast.unparse(node.value), resolver, namespace)
-        attr = getattr(type(owner), node.attr, None)
+        attr = _class_attribute(type(owner), node.attr)
         if attr is not None and (inspect.getdoc(attr) or "").strip():
             about = {**about, "doc": f"{describe(owner)['doc']}.{node.attr}"}
             return value, attr, about
     if callable(value) or inspect.ismodule(value):
         return value, value, about
     return value, type(value), about
+
+
+def _named_callable(value: Any) -> bool:
+    """A function, method or class: what has a signature worth showing.
+
+    `hooked()` first: `inspect.isroutine` and `isclass` use isinstance(), which reads `__class__`.
+    """
+    return not hooked(value) and (inspect.isroutine(value) or inspect.isclass(value))
+
+
+def _class_attribute(cls: type, name: str) -> Any:
+    """`cls.name`, for its docs: read through the guard where that is safe, else as it is stored."""
+    from .resolve import Unsafe, safe_getattr
+
+    try:
+        return safe_getattr(cls, name)
+    except Unsafe:
+        return inspect.getattr_static(cls, name, None)  # the descriptor itself: its docs, no code run
+    except AttributeError:
+        return None
 
 
 def _evaluate(expr: str, resolver: Any, namespace: dict[str, Any]) -> Any:
@@ -84,24 +106,43 @@ def signature(target: Any) -> str:
     except (TypeError, ValueError):
         return ""
     params = []
+    # `self` is in it only where the caller passes it: `pd.DataFrame.merge(df, …)`, not `df.merge(…)`
     for p in sig.parameters.values():
-        if p.name == "self":
-            continue
         s = p.name
         if p.kind is p.VAR_POSITIONAL:
             s = "*" + s
         elif p.kind is p.VAR_KEYWORD:
             s = "**" + s
         if p.default is not p.empty:
-            d = repr(p.default)
-            s += "=" + (d if len(d) <= 40 else d[:39] + "…")
+            s += "=" + default_text(p.default, 40)
         params.append(s)
     # mark where keyword-only parameters start, as Python writes it
-    kinds = [p.kind for p in sig.parameters.values() if p.name != "self"]
+    kinds = [p.kind for p in sig.parameters.values()]
     if inspect.Parameter.KEYWORD_ONLY in kinds and inspect.Parameter.VAR_POSITIONAL not in kinds:
         params.insert(kinds.index(inspect.Parameter.KEYWORD_ONLY), "*")
     name = getattr(target, "__name__", "") or type(target).__name__
     return f"{name}({', '.join(params)})"
+
+
+def default_text(value: Any, limit: int) -> str:
+    """A default value as the signature shows it. Only repr() what the trusted modules define:
+    the repr of the user's own objects is their code, and would run just to draw a hint."""
+    if not _plain_value(value, 2):
+        return f"<{type(value).__name__}>"
+    text = repr(value)
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _plain_value(value: Any, depth: int) -> bool:
+    cls = type(value)
+    if (cls.__module__ or "").split(".")[0] not in TRUSTED_MODULES or hooked(value):
+        return False
+    if cls in (list, tuple, set, frozenset):
+        return depth > 0 and len(value) <= 20 and all(_plain_value(v, depth - 1) for v in value)
+    if cls is dict:
+        return depth > 0 and len(value) <= 20 and all(
+            _plain_value(k, depth - 1) and _plain_value(v, depth - 1) for k, v in value.items())
+    return True
 
 
 def _cut(doc: str) -> str:
@@ -158,18 +199,15 @@ def signatures(exprs: list[str], resolver: Any, namespace: dict[str, Any]) -> li
 
 
 def _signature(value: Any) -> dict[str, Any] | None:
-    if not (inspect.isroutine(value) or inspect.isclass(value)):
+    if not _named_callable(value):
         return None
     sig = inspect.signature(value)
     docs = param_docs(inspect.getdoc(value) or "")
     params = []
-    for p in sig.parameters.values():
-        if p.name == "self":
-            continue
+    for p in sig.parameters.values():  # with `self` only where the caller passes it, as in signature()
         default = None
         if p.default is not p.empty:
-            default = repr(p.default)
-            default = default if len(default) <= 24 else default[:23] + "…"
+            default = default_text(p.default, 24)
         doc = docs.get(p.name) or docs.get(("*" if p.kind is p.VAR_POSITIONAL else "**") + p.name, "")
         params.append({"name": p.name, "kind": _KINDS[p.kind], "default": default, "doc": doc})
     return {"name": getattr(value, "__name__", "") or type(value).__name__, "params": params}

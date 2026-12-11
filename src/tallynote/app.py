@@ -828,8 +828,20 @@ class PandasEdit(App):
 
     def on_text_area_selection_changed(self, event: TextArea.SelectionChanged) -> None:
         area = event.text_area
-        if isinstance(area, CodeArea) and not self._show_call_hint(area):
+        if not isinstance(area, CodeArea) or self.focused is not area:
+            return  # e.g. the find bar selecting a match in another cell: hints are for the cell being edited
+        if self._show_call_hint(area):
+            if self._hint_timer is not None:
+                self._hint_timer.stop()  # a hint asked for before the cursor got here would replace it
+        else:
             self.schedule_hint(area)  # the kernel has to be asked: once the cursor rests
+
+    def forget_signatures(self) -> None:
+        """After a run or a restart names may be bound to other things; answers still on their way are stale."""
+        self._signatures = {}
+        self._signatures_gen += 1
+
+    _signatures_gen = 0
 
     # parameter hints: inside a call, the border shows its signature instead of the type
 
@@ -875,7 +887,7 @@ class PandasEdit(App):
         return [e for e in exprs if not e.isdigit()]
 
     def _update_hint(self, area: CodeArea) -> None:
-        if self.focused is not area:
+        if self.focused is not area or self._show_call_hint(area):
             return
         exprs = self.hint_exprs(area)
         unknown = [s.callee for s in self.call_context(area) if s.callee not in self._signatures]
@@ -886,11 +898,13 @@ class PandasEdit(App):
             return  # keep what is shown; asked again when the cursor moves
 
         async def ask() -> None:
-            text, cursor = area.text, area.cursor_location
+            text, cursor, gen = area.text, area.cursor_location, self._signatures_gen
             try:
                 if unknown:
                     sigs = await asyncio.to_thread(self.kernel.request, "signatures", exprs=unknown,
                                                    sources=self.sources())
+                    if gen != self._signatures_gen:
+                        return  # a cell ran or the kernel restarted meanwhile: these may be stale
                     self._signatures.update(zip(unknown, sigs))
                 if self.focused is not area or (area.text, area.cursor_location) != (text, cursor):
                     return  # moved on meanwhile: that move scheduled its own hint
@@ -1006,7 +1020,7 @@ class PandasEdit(App):
             if stray:
                 out["stdout"] = (out.get("stdout") or "") + stray
             cell.show(out, out["count"])
-            self._signatures = {}  # names may be bound to other things now
+            self.forget_signatures()
             if isinstance(self.focused, CodeArea):
                 self.schedule_hint(self.focused)  # what was sniffed may be live now
             return out["error"] is None
@@ -1029,7 +1043,7 @@ class PandasEdit(App):
     async def _restart_kernel(self, announce: bool = True) -> None:
         async with self._kernel_lock:
             self.kernel_gen += 1
-            self._signatures = {}
+            self.forget_signatures()
             try:
                 await asyncio.to_thread(self.kernel.restart)
             except Exception as e:  # noqa: BLE001

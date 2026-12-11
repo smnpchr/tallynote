@@ -16,6 +16,11 @@ from rich.text import Text
 from .context import expr_before, lex
 
 _KEYWORD_ARG = re.compile(r"\s*([A-Za-z_]\w*)\s*=(?!=)")
+_LAMBDA = re.compile(r"lambda\b")
+
+
+def _is_ident(c: str) -> bool:
+    return c.isalnum() or c == "_"
 
 
 @dataclass
@@ -46,6 +51,7 @@ def current_argument(inside: str) -> tuple[int, str | None]:
     index = 0
     start = 0
     quote: str | None = None
+    in_lambda = False  # between `lambda` and its `:`, commas separate the lambda's parameters
     i = 0
     while i < len(inside):
         c = inside[i]
@@ -61,11 +67,21 @@ def current_argument(inside: str) -> tuple[int, str | None]:
             quote = c * 3 if inside.startswith(c * 3, i) else c
             i += len(quote)
             continue
+        elif c == "#":  # a comment: brackets and commas in it count for nothing
+            nl = inside.find("\n", i)
+            i = len(inside) if nl < 0 else nl
+            continue
         elif c in "([{":
             depth += 1
         elif c in ")]}":
             depth -= 1
-        elif c == "," and depth == 0:
+        elif depth == 0 and _LAMBDA.match(inside, i) and (i == 0 or not _is_ident(inside[i - 1])):
+            in_lambda = True
+            i += len("lambda")
+            continue
+        elif c == ":" and depth == 0 and in_lambda:
+            in_lambda = False
+        elif c == "," and depth == 0 and not in_lambda:
             index += 1
             start = i + 1
         i += 1

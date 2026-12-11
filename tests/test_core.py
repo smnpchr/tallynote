@@ -323,3 +323,83 @@ def test_enter_after_a_comment_keeps_the_statements_indentation():
 
     assert newline_indent("    # a comment") == 4
     assert newline_indent("      ") == 6  # a blank line keeps where the cursor is
+
+
+def test_no_user_code_runs_for_hints_help_or_signatures():
+    import types
+
+    from tallynote.display import describe
+    from tallynote.help import help_for, signatures
+    from tallynote.resolve import Resolver, Unsafe
+
+    ran = []
+
+    class Spy:  # every attribute read, even __class__, is this code
+        def __getattribute__(self, name):
+            ran.append("__getattribute__")
+
+    class Meta(type):
+        @property
+        def p(cls):
+            ran.append("metaclass property")
+
+    class K(metaclass=Meta):
+        pass
+
+    class Descriptor:
+        def __get__(self, obj, owner):
+            ran.append("descriptor")
+            return 1
+
+    class C:
+        conn = Descriptor()
+
+    class Config:
+        def __repr__(self):
+            ran.append("__repr__")
+            return "Config()"
+
+    def load(path, cfg=Config(), opts=(Config(),)):
+        """Load it."""
+
+    @pd.api.extensions.register_dataframe_accessor("geo_tn_test")
+    class Geo:
+        def __init__(self, df):
+            ran.append("accessor")
+
+    lazy = types.ModuleType("lazy_tn_test")
+    lazy.__getattr__ = lambda name: ran.append("module __getattr__")
+    ns = {"spy": Spy(), "K": K, "C": C, "c": C(), "lazy": lazy, "load": load,
+          "df": pd.DataFrame({"a": [1]})}
+    r = Resolver(ns)
+    try:
+        for expr in ("spy.x", "K.p", "C.conn", "c.conn", "df.geo_tn_test", "lazy.x"):
+            with pytest.raises(Unsafe):
+                r.evaluate(expr)
+        assert describe(ns["spy"])["name"] == "Spy"  # a plain name: described by its class
+        help_for(["spy"], r, ns, "", 0, 0)
+        help_for(["c.conn"], r, ns, "", 0, 0)
+        sig = signatures(["load"], r, ns)[0]
+        assert [p["default"] for p in sig["params"]] == [None, "<Config>", "<tuple>"]
+    finally:
+        del pd.DataFrame.geo_tn_test
+    assert ran == []
+    assert r.evaluate("df.shape") == (1, 1) and r.evaluate("df.a.astype(str).str") is not None
+
+
+def test_a_function_called_through_its_class_keeps_self():
+    from tallynote.calltip import current_param
+    from tallynote.help import signatures
+
+    ns = {"pd": pd, "df": pd.DataFrame({"a": [1]})}
+    unbound, bound = signatures(["pd.DataFrame.merge", "df.merge"], Resolver(ns), ns)
+    assert unbound["params"][current_param(unbound["params"], 1, None)]["name"] == "right"
+    assert bound["params"][current_param(bound["params"], 1, None)]["name"] == "how"
+
+
+def test_commas_in_comments_and_lambdas_are_not_arguments():
+    from tallynote.calltip import current_argument
+
+    assert current_argument("left,  # see (orders, later\n    right, ") == (2, None)
+    assert current_argument("xs, key=lambda a, b: a, ") == (2, None)
+    assert current_argument("xs, key=lambda a, b") == (1, "key")

@@ -12,6 +12,7 @@ Three sources, tried in order:
 from __future__ import annotations
 
 import ast
+import functools
 import os
 import types
 from typing import Any
@@ -19,6 +20,7 @@ from typing import Any
 import pandas as pd
 
 from .census import FrameCensus, sniff
+from .display import TRUSTED_MODULES
 
 EVAL_ROW_LIMIT = 200_000  # frames larger than this are cut to their head for chain evaluation
 
@@ -72,39 +74,74 @@ def check_safe(node: ast.AST) -> None:
 
 # -- attribute access: reading an attribute can run code too --------------------------
 
-TRUSTED_MODULES = {"pandas", "numpy", "builtins", "datetime", "collections", "decimal"}
 _GUARD = "__tallynote_getattr__"
 _PLAIN = (types.FunctionType, types.BuiltinFunctionType, types.MethodDescriptorType,
           types.WrapperDescriptorType, types.MemberDescriptorType, types.GetSetDescriptorType,
           staticmethod, classmethod)
 
 
-def _trusted(cls: type) -> bool:
-    return (getattr(cls, "__module__", "") or "").split(".")[0] in TRUSTED_MODULES
+def _trusted(thing: Any) -> bool:
+    return (getattr(thing, "__module__", "") or "").split(".")[0] in TRUSTED_MODULES
 
 
 def _defined_in(cls: type, name: str) -> type | None:
     return next((c for c in cls.__mro__ if name in vars(c)), None)
 
 
+def _code_of(attr: Any) -> Any:
+    """Where the code that reading `attr` runs comes from: a property's getter, an accessor's class."""
+    if isinstance(attr, property):
+        return attr.fget
+    if isinstance(attr, functools.cached_property):
+        return attr.func
+    accessor = getattr(attr, "_accessor", None) if _trusted(type(attr)) else None
+    if isinstance(accessor, type):  # pandas' Accessor: registered accessors may be the user's
+        return accessor
+    return type(attr)
+
+
+def _check_descriptor(cls: type, name: str, where: str) -> bool:
+    """Raise Unsafe if reading `name` through `cls` would run untrusted code; False if `cls` has no such name."""
+    owner = _defined_in(cls, name)
+    if owner is None:
+        return False
+    attr = vars(owner)[name]
+    if hasattr(type(attr), "__get__") and not isinstance(attr, _PLAIN):
+        if not (_trusted(owner) and _trusted(_code_of(attr))):  # also: user code put onto pandas' classes
+            raise Unsafe(f"{where}.{name} runs code when read")
+    return True
+
+
+def _check_hook(cls: type, hook: str, where: str) -> None:
+    owner = _defined_in(cls, hook)
+    code = vars(owner)[hook] if owner is not None else None
+    if owner is not None and not (_trusted(owner) and (not isinstance(code, types.FunctionType) or _trusted(code))):
+        raise Unsafe(f"{where}.{hook}")
+
+
 def safe_getattr(obj: Any, name: str) -> Any:
     """`getattr`, unless that would run code outside pandas, numpy and the standard library.
 
     Hints and completion evaluate the expression at the cursor, so a property, a
-    cached_property or a `__getattr__` of the user's own classes would run just because
-    the cursor rests on it. Instance attributes and methods (not called) are fine.
+    cached_property, an accessor or a `__getattr__`/`__getattribute__` of the user's own
+    would run just because the cursor rests on it. Instance attributes and methods (not
+    called) are fine.
     """
-    if not isinstance(obj, (types.ModuleType, type)):
-        cls = type(obj)
-        owner = _defined_in(cls, name)
-        if owner is not None:
-            attr = vars(owner)[name]
-            if hasattr(type(attr), "__get__") and not isinstance(attr, _PLAIN) and not _trusted(owner):
-                raise Unsafe(f"{cls.__name__}.{name} runs code when read")
-        elif name not in getattr(obj, "__dict__", {}):
-            hook = _defined_in(cls, "__getattr__")
-            if hook is not None and not _trusted(hook):
-                raise Unsafe(f"{cls.__name__}.__getattr__")
+    cls = type(obj)  # never isinstance(): it reads __class__, through the object's own __getattribute__
+    if issubclass(cls, types.ModuleType):
+        module = str(vars(obj).get("__name__", ""))  # not getattr: a lazy module answers that too
+        lazy = callable(vars(obj).get("__getattr__"))
+        if name not in vars(obj) and lazy and module.split(".")[0] not in TRUSTED_MODULES:
+            raise Unsafe(f"{module}.__getattr__")  # a module's lazy attributes
+        return getattr(obj, name)
+    is_class = issubclass(cls, type)
+    where = str(vars(obj).get("__name__", cls.__name__)) if is_class else cls.__name__
+    _check_hook(cls, "__getattribute__", where)
+    if is_class:  # a class: its metaclass's descriptors, then its own, read without an instance
+        if not _check_descriptor(cls, name, where):
+            _check_descriptor(obj, name, where)
+    elif not _check_descriptor(cls, name, where) and name not in getattr(obj, "__dict__", {}):
+        _check_hook(cls, "__getattr__", where)
     return getattr(obj, name)
 
 
@@ -261,7 +298,7 @@ class _LazyNamespace(dict):
 
     def __getitem__(self, key: str) -> Any:
         v = super().__getitem__(key)
-        if self.limit and isinstance(v, pd.DataFrame) and len(v) > self.limit:
+        if self.limit and issubclass(type(v), pd.DataFrame) and len(v) > self.limit:  # not isinstance: __class__
             self.cut = True
             return v.head(self.limit)
         return v

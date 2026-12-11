@@ -420,5 +420,13 @@ def test_inside_a_call_the_border_shows_its_parameters(nb):
         assert "on: Column or index" in border(area)
         await pilot.press(*'"x")')  # out of the call: no parameter hint
         assert await wait_for(pilot, lambda: "merge(" not in border(area))
+        await pilot.press("enter", *"orders.merge(")  # typed in one go: the hint must stay
+        assert await wait_for(pilot, lambda: "merge(" in border(area))
+        await pilot.pause(2 * app.HINT_DELAY + 0.2)  # past the timer that the typing armed
+        assert "merge(" in border(area)
+        other = app.cells()[2].area  # `joined = orders.merge(customers, on=…)`, not being edited
+        other.move_cursor((0, len("joined = orders.merge(customers, ")))  # as the find bar does to a match
+        await pilot.pause()
+        assert not other.border_subtitle
 
     drive(nb, script)

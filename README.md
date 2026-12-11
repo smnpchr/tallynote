@@ -68,7 +68,10 @@ Where the data comes from, as shown in the list's header line:
   pandas method (see `SAFE_METHODS` in `resolve.py`). `to_csv`, `apply`,
   arbitrary functions and so on are never run by completion. Nor is reading an
   attribute that runs code outside pandas, numpy and the standard library: a
-  property, `cached_property` or `__getattr__` of your own classes. Frames over 200k
+  property, `cached_property`, `__getattr__` or `__getattribute__` of your own
+  classes or modules, or an accessor you registered on pandas' classes. Objects of
+  such classes are described by their class alone, and default values in signatures
+  are shown by type unless pandas, numpy or Python define them. Frames over 200k
   rows are cut to their head for this.
 
 ## What is this? Types at a glance
