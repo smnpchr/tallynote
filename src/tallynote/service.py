@@ -22,6 +22,7 @@ class Service:
     def __init__(self) -> None:
         self.kernel = Kernel()
         self.executing = False
+        self.shown: dict[Any, Any] = {}  # per cell: the frame its output shows, for scrolling it
         try:
             import pandas  # noqa: F401
 
@@ -57,8 +58,8 @@ class Service:
             "pid": os.getpid(),
         }
 
-    def run(self, code: str, sources: list[str]) -> dict[str, Any]:
-        from .display import to_display
+    def run(self, code: str, sources: list[str], key: Any = None) -> dict[str, Any]:
+        from .display import shown_frame, to_display
 
         self.executing = True
         try:
@@ -69,9 +70,13 @@ class Service:
         if self.resolver is not None:
             self.resolver.invalidate(sources)
         display = None
+        self.shown.pop(key, None)
         if outcome.has_value:
             try:
-                display = to_display(outcome.value)
+                shown = shown_frame(outcome.value)
+                display = to_display(outcome.value, shown)
+                if key is not None and shown is not None:
+                    self.shown[key] = shown
             except Exception as e:  # noqa: BLE001
                 display = {"type": "text", "text": f"<cannot display: {e!r}>"}
         return {"stdout": outcome.stdout, "error": outcome.error, "display": display, "count": self.kernel.count}
@@ -150,6 +155,13 @@ class Service:
             return {"expr": expr, "source": source, **describe(value)}
         return None
 
+    def rows(self, key: Any, start: int, count: int) -> dict[str, Any] | None:
+        """Another window of a cell's output table; None if the kernel no longer has it."""
+        from .display import frame_window
+
+        df = self.shown.get(key)
+        return None if df is None else frame_window(df, start, count)
+
     def why(self, expr: str, sources: list[str]) -> dict[str, Any]:
         if self.resolver is None:
             return {"error": f"pandas is not available in this kernel: {self.pandas_error}"}
@@ -179,6 +191,7 @@ def main(proto_in: BinaryIO, proto_out: BinaryIO) -> None:
         "census": service.census,
         "why": service.why,
         "inspect": service.inspect,
+        "rows": service.rows,
     }
     while True:
         try:

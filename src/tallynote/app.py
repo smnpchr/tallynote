@@ -159,6 +159,33 @@ class CodeArea(TextArea):
 
     line_numbers = True  # for every cell; toggled from the command palette
 
+    BINDINGS = [
+        Binding("ctrl+down", "step_down", "Output table, or next cell", show=False),
+        Binding("ctrl+up", "step_up", "Previous output table, or previous cell", show=False),
+    ]
+
+    def action_step_down(self) -> None:
+        """Ctrl+↓ goes one stop down: into this cell's table if it scrolls, else to the next cell."""
+        if self.cell.output.scrollable:
+            self.cell.output.enter()
+        else:
+            self.app.action_focus_cell(1)  # type: ignore[attr-defined]
+
+    def action_step_up(self) -> None:
+        """Ctrl+↑, the reverse: into the previous cell's table if it scrolls, else to the previous cell."""
+        cells = self.app.cells()  # type: ignore[attr-defined]
+        i = cells.index(self.cell)
+        if i == 0:
+            return
+        above = cells[i - 1]
+        if above.output.scrollable:
+            above.output.enter(from_below=True)
+        else:
+            above.area.focus()
+            last = above.area.document.line_count - 1
+            above.area.move_cursor((last, len(above.area.document[last])))
+            above.scroll_visible()
+
     def __init__(self, text: str) -> None:
         super().__init__(
             text,
@@ -295,6 +322,145 @@ class CodeArea(TextArea):
         self.border_subtitle = ""  # the type hint belongs to the cell being edited
 
 
+class Output(Static):
+    """A cell's output. A table longer than its window scrolls: Ctrl+↓ in the code enters it.
+
+    The kernel keeps the frame behind each cell's output; windows of it are asked for as the
+    cursor row moves, so the editor never holds more than one window.
+    """
+
+    DEFAULT_CSS = """
+    Output:focus { background: $boost; }
+    """
+    BINDINGS = [
+        Binding("up", "move(-1)", show=False),
+        Binding("down", "move(1)", show=False),
+        Binding("pageup", "move(-15)", show=False),
+        Binding("pagedown", "move(15)", show=False),
+        Binding("home", "jump(0)", show=False),
+        Binding("end", "jump(-1)", show=False),
+        Binding("escape,ctrl+up", "leave", show=False),
+        Binding("ctrl+down", "app.focus_cell(1)", show=False),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__(classes="output")
+        self.can_focus = False
+        self.prefix: list[Any] = []  # stdout, error: shown above the table
+        self.frame: dict | None = None  # the window of the table shown now
+        self.row = 0  # the cursor row, in the whole table
+        self.want: int | None = None  # the window start asked for
+        self.widths: dict[int, int] = {}  # widest text seen per column: windows keep their layout
+        self.notice = ""
+
+    @property
+    def cell(self) -> "Cell":
+        return self.parent  # type: ignore[return-value]
+
+    @property
+    def scrollable(self) -> bool:
+        return self.frame is not None and self.frame["shape"][0] > len(self.frame["rows"])
+
+    def set(self, prefix: list[Any], display: dict | None) -> None:
+        self.prefix = prefix
+        self.frame = display if display is not None and display.get("type") == "frame" else None
+        self.row, self.want, self.widths, self.notice = 0, None, {}, ""
+        self.can_focus = self.scrollable
+        self.display = bool(prefix or display)
+        self.redraw(display)
+
+    def redraw(self, display: dict | None = None) -> None:
+        parts = list(self.prefix)
+        if self.frame is not None:
+            parts.append(render_display(self.frame, self.widths, self.row if self.has_focus else None,
+                                        self.position()))
+        elif display is not None:
+            parts.append(render_display(display))
+        self.update(Group(*parts) if parts else "")
+
+    def position(self) -> Text | None:
+        if not self.scrollable:
+            return None
+        assert self.frame is not None
+        total = self.frame["shape"][0]
+        if not self.has_focus:
+            return Text(f"{total:,} rows · Ctrl+↓ from the code scrolls them", style="dim")
+        start = self.frame["start"]
+        t = Text(f"row {self.row + 1:,} of {total:,} · showing {start + 1:,}–{start + len(self.frame['rows']):,}"
+                 " · ↑↓ PgUp PgDn Home End · Ctrl+↑ code · Ctrl+↓ next cell", style="dim")
+        if self.notice:
+            t.append(f" · {self.notice}", style="yellow")
+        return t
+
+    def on_focus(self) -> None:
+        self.redraw()
+
+    def on_blur(self) -> None:
+        self.redraw()
+
+    def enter(self, from_below: bool = False) -> None:
+        """Focus the table: the cursor starts on the first row shown, or the last when coming from below."""
+        if self.frame is not None:
+            self.row = self.frame["start"] + (len(self.frame["rows"]) - 1 if from_below else 0)
+        self.focus()
+        self.scroll_visible()
+
+    def action_move(self, delta: int) -> None:
+        assert self.frame is not None
+        total = self.frame["shape"][0]
+        if delta < 0 and self.row == 0:
+            return self.action_leave()
+        if delta > 0 and self.row == total - 1:
+            self.app.action_focus_cell(1)  # type: ignore[attr-defined]
+            return
+        self.action_jump(max(0, min(total - 1, self.row + delta)))
+
+    def action_jump(self, row: int) -> None:
+        assert self.frame is not None
+        total, size, start = self.frame["shape"][0], len(self.frame["rows"]), self.frame["start"]
+        self.row = row % total
+        if self.row < start:
+            self.fetch(self.row)
+        elif self.row >= start + size:
+            self.fetch(self.row - size + 1)
+        self.redraw()
+
+    def action_leave(self) -> None:
+        area = self.cell.area
+        area.focus()
+        last = area.document.line_count - 1
+        area.move_cursor((last, len(area.document[last])))
+
+    def fetch(self, start: int) -> None:
+        """Ask the kernel for the window at `start`; while one request is out, only the newest wish is kept."""
+        busy = self.want is not None
+        self.want = start
+        if not busy:
+            self.run_worker(self._fetch(), group="rows")
+
+    async def _fetch(self) -> None:
+        app: PandasEdit = self.app  # type: ignore[assignment]
+        while self.want is not None and self.frame is not None:
+            want = self.want
+            if not app.kernel.alive or app.cell_running:
+                self.notice = "kernel busy: scrolling waits for the running cell"
+                break
+            try:
+                r = await asyncio.to_thread(app.kernel.request, "rows", key=self.cell.uid, start=want,
+                                            count=len(self.frame["rows"]))
+            except (KernelError, KernelGone):
+                r = None
+            if r is None:
+                self.notice = "the kernel no longer has this output: run the cell again"
+                break
+            self.frame = {**r, "about": self.frame.get("about")}
+            self.notice = ""
+            if self.want == want:
+                break
+        self.want = None
+        self.redraw()
+
+
 class Cell(Vertical):
     DEFAULT_CSS = """
     Cell { height: auto; margin: 0 0 1 0; }
@@ -316,7 +482,7 @@ class Cell(Vertical):
         self.outcome: dict | None = None  # the last run's answer from the kernel
         self.area = CodeArea(source.code)
         self.header = Static(classes="header")
-        self.output = Static(classes="output")
+        self.output = Output()
         self.output.display = False
 
     def compose(self) -> ComposeResult:
@@ -347,10 +513,7 @@ class Cell(Vertical):
             parts.append(Text(outcome["stdout"].rstrip("\n")))
         if outcome.get("error"):
             parts.append(Text(outcome["error"].rstrip("\n"), style="red"))
-        elif outcome.get("display"):
-            parts.append(render_display(outcome["display"]))
-        self.output.update(Group(*parts) if parts else "")
-        self.output.display = bool(parts)
+        self.output.set(parts, None if outcome.get("error") else outcome.get("display"))
         self.update_header()
 
 
@@ -370,8 +533,13 @@ def format_hint(about: dict | None, style: str = "") -> Text | str:
     return t
 
 
-def render_display(d: dict) -> Any:
-    """A cell's value, as the kernel formatted it, with what kind of value it is."""
+def render_display(d: dict, widths: dict[int, int] | None = None, row: int | None = None,
+                   position: Text | None = None) -> Any:
+    """A cell's value, as the kernel formatted it, with what kind of value it is.
+
+    For a table: `widths` (updated here) keeps columns from jumping as windows change,
+    `row` is the cursor row in the whole table, `position` a line on where the window is.
+    """
     about = d.get("about")
     if d.get("type") != "frame":
         text = Text(d.get("text", ""))
@@ -382,14 +550,20 @@ def render_display(d: dict) -> Any:
     caption = format_hint(about, "dim") if about else Text(f"{rows:,} rows × {cols} columns", style="dim")
     if about and about["name"].endswith("GroupBy"):
         caption.append(" (showing group sizes)", style="dim italic")
+    widths = {} if widths is None else widths
+    headers = d["index_names"] + d["columns"]
+    for i, h in enumerate(headers):
+        widths[i] = max([widths.get(i, 0), len(h)] + [len(r[i]) for r in d["rows"]])
     t = Table(show_edge=False, header_style="bold")
-    for n in d["index_names"]:
-        t.add_column(Text(n), style="dim")
-    for name, numeric in zip(d["columns"], d["numeric"]):
-        t.add_column(Text(name), justify="right" if numeric else "left")
-    for row in d["rows"]:
-        t.add_row(*[Text(x) for x in row])
-    return Group(t, caption)
+    n_index = len(d["index_names"])
+    for i, h in enumerate(headers):
+        numeric = i >= n_index and d["numeric"][i - n_index]
+        t.add_column(Text(h), style="dim" if i < n_index else "", min_width=widths[i],
+                     justify="right" if numeric else "left")
+    start = d.get("start", 0)
+    for i, r in enumerate(d["rows"]):
+        t.add_row(*[Text(x) for x in r], style="reverse" if row == start + i else None)
+    return Group(t, caption, position) if position is not None else Group(t, caption)
 
 
 # --- census and why panel ------------------------------------------------------------
@@ -527,7 +701,7 @@ class PandasEdit(App):
 
     def current(self) -> Cell | None:
         f = self.focused
-        return f.parent if isinstance(f, CodeArea) else None  # type: ignore[return-value]
+        return f.parent if isinstance(f, (CodeArea, Output)) else None  # type: ignore[return-value]
 
     def notebook_text(self) -> str:
         return cellfile.serialize([c.source() for c in self.cells()])
@@ -681,7 +855,8 @@ class PandasEdit(App):
             cell.update_header("running…")
             gen = self.kernel_gen
             try:
-                out = await asyncio.to_thread(self.kernel.request, "run", code=cell.area.text, sources=self.sources())
+                out = await asyncio.to_thread(self.kernel.request, "run", code=cell.area.text, sources=self.sources(),
+                                            key=cell.uid)
             except KernelGone:
                 if gen != self.kernel_gen:
                     error = "The kernel was restarted while this cell ran."

@@ -15,20 +15,13 @@ ROWS = 15
 TEXT_LIMIT = 20_000
 
 
-def to_display(value: Any) -> dict[str, Any]:
-    try:
-        import pandas as pd
-    except ImportError:
-        pd = None
+def to_display(value: Any, shown: Any = ...) -> dict[str, Any]:
+    """`shown`: the value's `shown_frame`, if the caller has it already."""
     about = describe(value)
-    if pd is not None:
-        shown = value
-        if _is_groupby(value, pd):
-            shown = _group_sizes(value, pd)
-        if isinstance(shown, pd.Series):
-            shown = shown.to_frame()
-        if isinstance(shown, pd.DataFrame):
-            return {**_frame(shown, pd), "about": about}
+    if shown is ...:
+        shown = shown_frame(value)
+    if shown is not None:
+        return {**frame_window(shown), "about": about}
     text = repr(value)
     if len(text) > TEXT_LIMIT:
         text = text[:TEXT_LIMIT] + f"\n… ({len(text) - TEXT_LIMIT:,} more characters)"
@@ -150,8 +143,25 @@ def doc_name(cls: type, value: Any = None) -> str:
     return f"{mod}.{cls.__qualname__}"
 
 
-def _frame(df: Any, pd: Any) -> dict[str, Any]:
-    head = df.head(ROWS)
+def shown_frame(value: Any) -> Any:
+    """The DataFrame a value is shown as (a Series as one column, a GroupBy as its group sizes), or None."""
+    try:
+        import pandas as pd
+    except ImportError:
+        return None
+    if _is_groupby(value, pd):
+        value = _group_sizes(value, pd)
+    if isinstance(value, pd.Series):
+        value = value.to_frame()
+    return value if isinstance(value, pd.DataFrame) else None
+
+
+def frame_window(df: Any, start: int = 0, count: int = ROWS) -> dict[str, Any]:
+    """Rows `start` … `start + count` of `df`, as strings."""
+    import pandas as pd
+
+    start = max(0, min(start, len(df) - count))
+    head = df.iloc[start:start + count]
     rows = []
     for idx, row in head.iterrows():
         idx_vals = idx if isinstance(idx, tuple) else (idx,)
@@ -163,6 +173,7 @@ def _frame(df: Any, pd: Any) -> dict[str, Any]:
         "columns": [str(c) for c in df.columns],
         "numeric": [bool(pd.api.types.is_numeric_dtype(df.dtypes.iloc[i])) for i in range(df.shape[1])],
         "rows": rows,
+        "start": start,
     }
 
 

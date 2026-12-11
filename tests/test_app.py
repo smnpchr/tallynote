@@ -318,3 +318,55 @@ def test_the_type_at_the_cursor_is_shown_on_the_cells_border(nb):
         assert "pandas.api.typing.DataFrameGroupBy" in str(area.border_subtitle)
 
     drive(nb, script)
+
+
+def test_arrows_move_between_the_quit_dialogs_buttons(nb):
+    before = open(nb).read()
+
+    async def script(app, pilot):
+        await pilot.press("x", "ctrl+q")
+        await pilot.pause()
+        await pilot.press("left")  # from Save to Quit
+        assert app.screen.focused.id == "discard"
+        await pilot.press("right", "left", "enter")
+        await pilot.pause()
+
+    assert drive(nb, script) is False
+    assert open(nb).read() == before
+
+
+def test_a_long_output_table_scrolls_with_the_arrows(nb):
+    from tallynote.app import Output
+
+    async def script(app, pilot):
+        await pilot.press("ctrl+j")
+        assert await wait_for(pilot, lambda: app.cells()[0].count == 1)
+        await pilot.press("ctrl+n", *"orders", "ctrl+j")
+        cell = app.cells()[1]
+        assert await wait_for(pilot, lambda: cell.count is not None)
+        out = cell.output
+        assert out.scrollable and out.frame["start"] == 0
+        await pilot.press("down")  # plain arrows still move between cells
+        assert app.focused is app.cells()[2].area
+        await pilot.press("up", "ctrl+down")
+        assert isinstance(app.focused, Output)
+        await pilot.press(*["down"] * 20)
+        assert out.row == 20
+        assert await wait_for(pilot, lambda: out.frame["start"] == 6)  # the window followed the cursor
+        assert out.frame["rows"][-1][1] == "21"  # order_id of row 20
+        await pilot.press("end")
+        assert await wait_for(pilot, lambda: out.frame["start"] == 5000 - 15)
+        await pilot.press("ctrl+up")
+        assert app.focused is cell.area
+        await pilot.press("ctrl+down", "ctrl+down")  # into the table, then on to the next cell
+        assert app.focused is app.cells()[2].area
+        await pilot.press("ctrl+down")  # no table to scroll here: straight to the next cell
+        assert app.focused is app.cells()[3].area
+        await pilot.press("ctrl+up")  # and back the same way
+        assert app.focused is app.cells()[2].area
+        await pilot.press("ctrl+up")  # into the table above, on its last row shown
+        assert app.focused is out and out.row == out.frame["start"] + 14
+        await pilot.press("ctrl+up", "ctrl+up")  # its code, then the cell above
+        assert app.focused is app.cells()[0].area
+
+    drive(nb, script)

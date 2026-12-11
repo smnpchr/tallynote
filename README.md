@@ -125,6 +125,10 @@ The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
 | Backspace in leading spaces | back to the previous indent level |
 | Tab / Enter, Esc | accept, dismiss |
 | ↑ ↓ at a cell's edge, Alt+↑ ↓ | move between cells |
+| Ctrl+↓, Ctrl+↑ | one stop down: into the cell's output table when it has more rows than shown, else the next cell; and the same upwards: the previous cell's table, else its code |
+| in an output table: ↑ ↓, PgUp PgDn, Home End | move the row cursor (the window follows), first / last row |
+| in an output table: Ctrl+↑ / Esc, Ctrl+↓ | back to the code, on to the next cell |
+| in the quit dialog: ← → ↑ ↓, Enter | choose a button, press it |
 | F2 | census of the frame under the cursor (otherwise all frames) |
 | F3 | why is this expression empty |
 | Ctrl+N, F8 | new cell below, delete cell |
@@ -171,7 +175,8 @@ fallback key.
 
 - No polars yet. The census only needs `isna`, `value_counts` and `min`/`max`,
   so polars support would be small.
-- Wide output tables are squeezed to fit the width, not scrolled.
+- Wide output tables are squeezed to fit the width, not scrolled sideways. Long
+  ones scroll: the kernel keeps each cell's last table and sends 15 rows at a time.
 
 ## License
 

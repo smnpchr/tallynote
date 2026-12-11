@@ -30,6 +30,8 @@ class QuitDialog(ModalScreen[str | None]):
         Binding("s", "choose('save')", "Save and quit", show=False),
         Binding("q", "choose('discard')", "Quit without saving", show=False),
         Binding("escape", "choose(None)", "Cancel", show=False),
+        Binding("left,up", "app.focus_previous", "Previous button", show=False),
+        Binding("right,down", "app.focus_next", "Next button", show=False),
     ]
 
     def __init__(self, name: str) -> None:
