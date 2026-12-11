@@ -7,8 +7,8 @@ import time
 
 import pytest
 
-from pandas_edit.client import KernelClient, KernelError, find_python
-from pandas_edit.protocol import KernelGone
+from tallynote.client import KernelClient, KernelError, find_python
+from tallynote.protocol import KernelGone
 
 SAMPLES = os.path.join(os.path.dirname(__file__), "..", "samples")
 

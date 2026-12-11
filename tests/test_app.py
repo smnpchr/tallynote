@@ -6,7 +6,7 @@ import shutil
 
 import pytest
 
-from pandas_edit.app import PandasEdit
+from tallynote.app import PandasEdit
 
 DEMO = os.path.join(os.path.dirname(__file__), "..", "samples", "demo.py")
 
@@ -215,7 +215,7 @@ async def wait_for(pilot, condition, timeout=5.0):
 
 
 def test_completion_comes_from_the_kernel(nb):
-    from pandas_edit.app import CompletionMenu
+    from tallynote.app import CompletionMenu
 
     async def script(app, pilot):
         await pilot.press("ctrl+j")  # run the loading cell

@@ -28,7 +28,7 @@ from .protocol import KernelGone, receive, send
 BOOT = r"""
 import importlib.util, json, os, sys
 
-dirs = json.loads(os.environ.pop("PANDAS_EDIT_DIRS"))
+dirs = json.loads(os.environ.pop("TALLYNOTE_DIRS"))
 
 class _Finder:
     def __init__(self, names):
@@ -40,7 +40,7 @@ class _Finder:
         return importlib.util.spec_from_file_location(
             name, os.path.join(d, "__init__.py"), submodule_search_locations=[d])
 
-sys.meta_path.insert(0, _Finder({"pandas_edit": dirs.pop("pandas_edit")}))  # always ours
+sys.meta_path.insert(0, _Finder({"tallynote": dirs.pop("tallynote")}))  # always ours
 sys.meta_path.append(_Finder(dirs))  # jedi, parso: only if the project has none
 
 proto_in = os.fdopen(os.dup(0), "rb", buffering=0)
@@ -50,7 +50,7 @@ os.dup2(null, 0)
 os.close(null)
 os.dup2(2, 1)
 
-from pandas_edit.service import main
+from tallynote.service import main
 main(proto_in, proto_out)
 """
 
@@ -85,7 +85,7 @@ def find_python(notebook: str | None, explicit: str | None = None) -> str:
     if explicit:
         return _interpreter_in(explicit) or explicit
     venv = os.environ.get("VIRTUAL_ENV")
-    # `uv run pandas-edit` sets $VIRTUAL_ENV to the editor's own environment: that is not the project's
+    # `uv run tallynote` sets $VIRTUAL_ENV to the editor's own environment: that is not the project's
     if venv and not _same_path(venv, sys.prefix) and (py := _interpreter_in(venv)):
         return py
     start = os.path.dirname(os.path.abspath(notebook)) if notebook else os.getcwd()
@@ -118,9 +118,9 @@ def _interpreter_in(path: str) -> str | None:
 
 
 def _module_dirs() -> dict[str, str]:
-    import pandas_edit
+    import tallynote
 
-    dirs = {"pandas_edit": os.path.dirname(pandas_edit.__file__)}
+    dirs = {"tallynote": os.path.dirname(tallynote.__file__)}
     for name in ("jedi", "parso"):
         try:
             mod = __import__(name)
@@ -142,7 +142,7 @@ class KernelClient:
     # -- lifecycle -----------------------------------------------------------------------
 
     def start(self) -> KernelInfo:
-        env = dict(os.environ, PANDAS_EDIT_DIRS=json.dumps(_module_dirs()), PYTHONUNBUFFERED="1")
+        env = dict(os.environ, TALLYNOTE_DIRS=json.dumps(_module_dirs()), PYTHONUNBUFFERED="1")
         self.proc = subprocess.Popen(
             [self.python, "-c", BOOT],
             cwd=self.cwd,

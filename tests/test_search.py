@@ -2,7 +2,7 @@ import re
 
 import pytest
 
-from pandas_edit.search import Match, Options, compile_query, find_all, next_match, replace_all, replacement
+from tallynote.search import Match, Options, compile_query, find_all, next_match, replace_all, replacement
 
 CELLS = ["orders = load()\norders.head()", "x = 1", "Orders.tail()  # orders"]
 

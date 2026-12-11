@@ -3,11 +3,11 @@ import os
 import pandas as pd
 import pytest
 
-from pandas_edit.cells import parse, serialize
-from pandas_edit.complete import complete
-from pandas_edit.context import analyse
-from pandas_edit.resolve import Resolver, Unsafe, check_safe
-from pandas_edit.why import why
+from tallynote.cells import parse, serialize
+from tallynote.complete import complete
+from tallynote.context import analyse
+from tallynote.resolve import Resolver, Unsafe, check_safe
+from tallynote.why import why
 
 SAMPLES = os.path.join(os.path.dirname(__file__), "..", "samples")
 
@@ -222,7 +222,7 @@ def test_why_says_when_values_do_not_cooccur(ns):
 
 
 def test_kernel_returns_last_value_and_clean_traceback():
-    from pandas_edit.kernel import Kernel
+    from tallynote.kernel import Kernel
 
     k = Kernel()
     out = k.run("x = 2\nprint('hi')\nx + 1")
@@ -232,7 +232,7 @@ def test_kernel_returns_last_value_and_clean_traceback():
 
 
 def test_large_frames_rank_columns_from_a_sample(monkeypatch):
-    import pandas_edit.census as census_mod
+    import tallynote.census as census_mod
 
     monkeypatch.setattr(census_mod, "SAMPLE_ROWS", 10)
     df = pd.DataFrame({"a": range(100), "b": [None] * 100, "c": [None] * 90 + [1.0] * 10})

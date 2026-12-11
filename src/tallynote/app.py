@@ -367,7 +367,7 @@ def render_why(w: dict) -> Any:
 
 
 class PandasEdit(App):
-    TITLE = "pandas-edit"
+    TITLE = "tallynote"
     CSS = """
     Screen { layers: base overlay; }
     #main { height: 1fr; }
@@ -941,7 +941,7 @@ class PandasEdit(App):
 def main() -> None:
     import argparse
 
-    p = argparse.ArgumentParser(prog="pandas-edit", description="A terminal notebook for pandas.")
+    p = argparse.ArgumentParser(prog="tallynote", description="A terminal notebook for pandas.")
     p.add_argument("file", nargs="?", help="a .py file in # %% cell format (created on save)")
     p.add_argument("--python", help="interpreter or venv for the kernel "
                    "(default: $VIRTUAL_ENV, else the nearest .venv above the notebook, else this Python)")
@@ -960,7 +960,7 @@ def main() -> None:
 class KeyProbe(App):
     """Shows what the terminal reports for each key, to find which bindings it can send."""
 
-    TITLE = "pandas-edit --keys"
+    TITLE = "tallynote --keys"
     BINDINGS = [Binding("ctrl+q", "quit", "Quit", priority=True)]
 
     def compose(self) -> ComposeResult:

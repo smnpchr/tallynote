@@ -1,5 +1,5 @@
 [project]
-name = "pandas-edit"
+name = "tallynote"
 version = "0.1.0"
 description = "A terminal notebook for pandas with completion from the data itself"
 authors = [
@@ -13,7 +13,7 @@ dependencies = [
 ]
 
 [project.scripts]
-pandas-edit = "pandas_edit.app:main"
+tallynote = "tallynote.app:main"
 
 [build-system]
 requires = ["uv_build>=0.11.26,<0.12.0"]

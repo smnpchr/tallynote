@@ -1,11 +1,14 @@
-# pandas-edit
+# tallynote
 
-A terminal notebook for pandas. Completion comes from the data itself, much like
-the census in fhir-walk: it offers the columns that are *present*, ranked by how
-populated they are, and the values *observed* in them, with counts.
+**A terminal notebook for pandas that completes from your data.**
+
+Completion is backed by a *census* of each DataFrame: it offers the columns that
+are actually *present*, ranked by how populated they are, and the values
+*observed* in them, with counts.
 
 ```
-uv run pandas-edit samples/demo.py
+uv tool install .                # from a clone of this repository; or: pipx install .
+tallynote samples/demo.py
 ```
 
 Notebooks are plain `.py` files with `# %%` cell markers (the percent format),
@@ -18,8 +21,7 @@ own environment; your code runs in a **kernel** process that uses your
 project's Python:
 
 ```
-uv tool install ~/projects/pandas-edit     # or: pipx install ~/projects/pandas-edit
-cd my-project && pandas-edit analysis.py
+cd my-project && tallynote analysis.py
 ```
 
 The kernel's interpreter is chosen in this order:
@@ -135,7 +137,7 @@ fallback key.
 | `kernel.py`, `display.py` | kernel side: running a cell; turning its value into display strings |
 | `app.py` | Textual UI |
 
-`uv run pytest` runs the tests; `tests/test_app.py` drives the UI headlessly.
+`uv run pytest` runs the tests (from a clone, with uv); `tests/test_app.py` drives the UI headlessly.
 
 ## Not yet
 

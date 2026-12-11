@@ -1,4 +1,4 @@
-from pandas_edit.history import CellState, DeleteCell, History, InsertCell, ReplaceTexts
+from tallynote.history import CellState, DeleteCell, History, InsertCell, ReplaceTexts
 
 
 class FakeNotebook:
@@ -125,7 +125,7 @@ def test_a_new_operation_clears_redo():
 
 
 def test_split_and_join_texts():
-    from pandas_edit.history import join_texts, split_text
+    from tallynote.history import join_texts, split_text
 
     text = "a = 1\n\nb = 2\n"
     assert split_text(text, text.index("b")) == ("a = 1", "b = 2")
