@@ -155,6 +155,15 @@ class Service:
             return {"expr": expr, "source": source, **describe(value)}
         return None
 
+    def help(self, exprs: list[str], text: str, line: int, column: int, sources: list[str]) -> dict[str, Any] | None:
+        """F1: signature and docstring of the first of `exprs` that evaluates safely, else Jedi's."""
+        from .help import help_for
+
+        if self.resolver is not None:
+            self.resolver.sources = sources
+        return help_for(exprs if self.resolver is not None else [], self.resolver, self.kernel.namespace,
+                        text, line, column)
+
     def rows(self, key: Any, start: int, count: int) -> dict[str, Any] | None:
         """Another window of a cell's output table; None if the kernel no longer has it."""
         from .display import frame_window
@@ -192,6 +201,7 @@ def main(proto_in: BinaryIO, proto_out: BinaryIO) -> None:
         "why": service.why,
         "inspect": service.inspect,
         "rows": service.rows,
+        "help": service.help,
     }
     while True:
         try:

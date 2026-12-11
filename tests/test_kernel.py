@@ -133,3 +133,21 @@ def test_find_python_prefers_explicit_then_venv_then_dot_venv(tmp_path, monkeypa
     monkeypatch.setenv("VIRTUAL_ENV", sys.prefix)  # what `uv run` sets: the editor's own env
     assert find_python(nb) == str(py)
     assert find_python(str(tmp_path / "elsewhere.py")) == sys.executable
+
+
+def test_help_documents_methods_properties_and_data(kernel):
+    run(kernel, 'import pandas as pd\norders = pd.read_csv("orders.csv")')
+
+    def ask(*exprs):
+        return kernel.request("help", exprs=list(exprs), text="", line=0, column=0, sources=[])
+
+    h = ask("orders.merge")
+    assert h["title"] == "pandas.DataFrame.merge" and h["signature"].startswith("merge(right, how='inner'")
+    assert "Parameters" in h["doc"]
+    assert ask("orders.loc")["title"] == "pandas.DataFrame.loc"  # the property's docs, not the indexer's
+    assert ask("orders.loc")["signature"] == ""
+    g = ask('orders.groupby("country")')
+    assert g["title"] == "pandas.api.typing.DataFrameGroupBy" and g["signature"] == ""
+    assert ask("pd.read_csv")["title"] == "pandas.read_csv"
+    assert ask("orders.nope", "orders")["title"] == "pandas.DataFrame"  # falls back to the receiver
+    assert ask('orders.to_csv("x.csv").sum') is None or not os.path.exists(os.path.join(SAMPLES, "x.csv"))

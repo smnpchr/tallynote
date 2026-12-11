@@ -370,3 +370,30 @@ def test_a_long_output_table_scrolls_with_the_arrows(nb):
         assert app.focused is app.cells()[0].area
 
     drive(nb, script)
+
+
+def panel_text(static):
+    from rich.console import Console
+
+    console = Console(width=100, record=True, file=open(os.devnull, "w"))
+    console.print(static.content)
+    return console.export_text()
+
+
+def test_f1_explains_the_call_the_cursor_is_in(nb):
+    async def script(app, pilot):
+        await pilot.press("ctrl+j")
+        assert await wait_for(pilot, lambda: app.cells()[0].count == 1)
+        await pilot.press("ctrl+n", *"orders.merge(customers, ho")
+        area = app.cells()[1].area
+        assert app.help_exprs(area)[:2] == ["ho", "orders.merge"]  # `ho` does not evaluate: merge it is
+        await pilot.press("f1")
+        body = app.query_one("#panel-body")
+        assert await wait_for(pilot, lambda: "pandas.DataFrame.merge" in panel_text(body))
+        assert "merge(right, how='inner'" in panel_text(body)
+        await pilot.press("f1")  # again: into the panel, to scroll it
+        assert app.focused.id == "panel"
+        await pilot.press("escape")
+        assert app.focused is area and not app.query_one("#panel").display
+
+    drive(nb, script)

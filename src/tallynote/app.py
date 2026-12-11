@@ -566,7 +566,105 @@ def render_display(d: dict, widths: dict[int, int] | None = None, row: int | Non
     return Group(t, caption, position) if position is not None else Group(t, caption)
 
 
-# --- census and why panel ------------------------------------------------------------
+# --- help, census and why panel -------------------------------------------------------
+
+_DIRECTIVES = {"versionadded": "New in", "versionchanged": "Changed in", "deprecated": "Deprecated since"}
+_SECTION_PARAMS = {"Parameters", "Other Parameters", "Returns", "Yields", "Raises", "Attributes", "Warns"}
+
+
+def render_help(h: dict | None) -> Any:
+    """F1: name, signature, then the docstring with its numpydoc sections set off."""
+    if not h:
+        return Text("No help here: put the cursor on a name, a method or inside a call.\n"
+                    "Only expressions completion may evaluate are looked up (no unsafe calls).", style="dim")
+    parts: list[Any] = [Text(h["title"], style="bold")]
+    if h.get("about") and h["about"]["name"] != "method":  # a method's line would repeat the title
+        parts.append(format_hint(h["about"], "dim"))
+    if h.get("signature"):
+        parts.append(Text("\n" + h["signature"], style="cyan"))
+    parts.append(Text(""))
+    parts += render_docstring(h.get("doc", ""))
+    url = doc_url(h["title"])
+    if url:
+        parts.append(Text.assemble(("\nonline: ", "dim"), (url, f"link {url}")))
+    hint = "F1 again or click to scroll · Esc closes" if not h.get("jedi") else "from Jedi · Esc closes"
+    parts.append(Text(hint, style="dim"))
+    return Group(*parts)
+
+
+def render_docstring(doc: str) -> list[Any]:
+    """A numpydoc docstring for a narrow panel: paragraphs reflowed, sections and parameters set off.
+
+    Docstrings are wrapped at ~80 columns by hand; wrapped again by the panel they turn
+    ragged, so each paragraph is joined into one line and left to the panel to wrap.
+    """
+    from rich.padding import Padding
+
+    out: list[Any] = []
+    lines = doc.split("\n")
+    section = ""
+    para: list[str] = []
+    para_indent = 0
+
+    def flush() -> None:
+        if not para:
+            return
+        body = Text(" ".join(l.strip() for l in para))
+        out.append(Padding(body, (0, 0, 0, 2)) if para_indent else body)
+        para.clear()
+
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+        if stripped and nxt and set(nxt) == {"-"}:  # a section heading, underlined by the next line
+            flush()
+            section = stripped
+            if out and not (isinstance(out[-1], Text) and not out[-1].plain):
+                out.append(Text(""))
+            out.append(Text(section, style="bold underline"))
+            continue
+        if stripped and set(stripped) == {"-"} and section:
+            continue
+        if section == "Examples":  # code and printed tables: as they are
+            out.append(Text(line, style="cyan" if stripped.startswith((">>>", "...")) else ""))
+            continue
+        if not stripped:
+            flush()
+            if out and not (isinstance(out[-1], Text) and not out[-1].plain):
+                out.append(Text(""))
+            continue
+        if stripped.startswith(".. "):  # .. warning:: / .. versionadded:: 2.0
+            flush()
+            directive, _, rest = stripped[3:].partition("::")
+            label = _DIRECTIVES.get(directive.strip(), directive.strip().capitalize() + ":")
+            out.append(Text.assemble((label, "bold yellow"), " " + rest.strip()))
+            continue
+        indent = len(line) - len(line.lstrip())
+        if section in _SECTION_PARAMS and indent == 0:
+            flush()
+            name, _, kind = stripped.partition(" : ")
+            out.append(Text.assemble((name, "bold yellow"), (f" : {kind}" if kind else "", "dim")))
+            continue
+        starts_item = stripped.startswith(("* ", "- ", ">>>"))
+        continues_item = para and para[0].lstrip().startswith(("* ", "- ")) and indent > para_indent
+        if para and not continues_item and (indent != para_indent or starts_item):
+            flush()
+        if not para:
+            para_indent = indent
+        para.append(line)
+    flush()
+    return out
+
+
+def doc_url(title: str) -> str | None:
+    """The page of `title` in the pandas API reference (the current release's: not every version has one)."""
+    if not title.startswith("pandas."):
+        return None
+    base = "https://pandas.pydata.org/docs"
+    rest = title.removeprefix("pandas.api.typing.")
+    if rest != title and "." not in rest:  # GroupBy, Rolling, …: their methods have pages, they do not
+        return f"{base}/search.html?q={rest}"
+    return f"{base}/reference/api/{title}.html"
 
 
 def render_census(c: dict) -> Any:
@@ -637,6 +735,7 @@ class PandasEdit(App):
         Binding("f5", "run_all", "Run all", priority=True),
         Binding("f4", "interrupt", "Interrupt", priority=True, show=False),
         Binding("ctrl+space,ctrl+@", "complete", "Complete", priority=True),
+        Binding("f1", "help", "Help", priority=True),
         Binding("f2", "census", "Census", priority=True),
         Binding("f3", "why", "Why empty", priority=True),
         Binding("ctrl+n", "new_cell", "New cell", priority=True),
@@ -651,6 +750,7 @@ class PandasEdit(App):
         Binding("ctrl+y,ctrl+shift+z", "redo", "Redo", priority=True, show=False),
         Binding("ctrl+s", "save", "Save", priority=True),
         Binding("ctrl+q", "quit", "Quit", priority=True),
+        Binding("escape", "close_panel", "Close panel", show=False),
     ]
 
     def __init__(self, path: str | None, python: str | None = None) -> None:
@@ -1214,7 +1314,42 @@ class PandasEdit(App):
         self.query_one("#panel").display = True
 
     def action_close_panel(self) -> None:
-        self.query_one("#panel").display = False
+        panel = self.query_one("#panel")
+        if panel.display and self.focused is panel and self._panel_return is not None:
+            self._panel_return.focus()  # back to the code the panel was opened from
+        panel.display = False
+
+    _panel_return: CodeArea | None = None
+    _help_shown: list[str] | None = None  # what the help panel explains now
+
+    def help_exprs(self, area: CodeArea) -> list[str]:
+        """What F1 explains, best first: the expression at the cursor, the call it is in, its receiver.
+
+        `orders.merge(customers, on=|` → orders.merge; `orders.groupby("cou|` → orders.groupby.
+        """
+        exprs = self.hint_exprs(area)
+        text = area.text
+        before = text[:area.offset_of(area.cursor_location)]
+        calls = [b for b in lex(before).stack if b.char == "("]
+        if calls and (callee := expr_before(text, calls[-1].pos)) and callee not in exprs:
+            exprs.insert(1 if exprs and not before.endswith((".", "(", ",", " ", "=")) else 0, callee)
+        return exprs
+
+    def action_help(self) -> None:
+        panel = self.query_one("#panel")
+        area = self.focused if isinstance(self.focused, CodeArea) else None
+        if area is None:
+            if self.focused is panel:
+                self.action_close_panel()  # F1 again: back to the code
+            return
+        exprs = self.help_exprs(area)
+        if panel.display and self._help_shown == exprs:
+            self._panel_return = area  # F1 again on the same thing: into the panel, to scroll it
+            panel.focus()
+            return
+        self._help_shown = exprs
+        row, col = area.cursor_location
+        self._ask_kernel_for_panel("help", render_help, exprs=exprs, text=area.text, line=row, column=col)
 
     def _expr_at_cursor(self, area: CodeArea) -> str | None:
         row, col = area.cursor_location

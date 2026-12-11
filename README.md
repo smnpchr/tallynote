@@ -85,6 +85,13 @@ On a method name it is the method's page (`pandas.Series.str.lower`). Each
 output carries the same line, e.g. `Series · 'amount' · float64 · 5 rows · index: country`.
 A GroupBy shows its group sizes instead of `<… object at 0x…>`.
 
+F1 opens the docstring in the side panel. The cursor can be on a name (`orders.merge`),
+on a property (`df.loc` shows `DataFrame.loc`, not the indexer class), after a dot,
+or anywhere inside a call (`orders.merge(customers, ho` shows `merge`). It is looked
+up in the kernel, so it is the documentation of the pandas you run, with a link to the
+page in the online reference. What completion may not evaluate is left to Jedi,
+which only reads the source.
+
 ## Why is it empty? (F3)
 
 F3 explains the current line, or the selection. It cuts the expression into its
@@ -129,6 +136,7 @@ The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
 | in an output table: ↑ ↓, PgUp PgDn, Home End | move the row cursor (the window follows), first / last row |
 | in an output table: Ctrl+↑ / Esc, Ctrl+↓ | back to the code, on to the next cell |
 | in the quit dialog: ← → ↑ ↓, Enter | choose a button, press it |
+| F1 | help: signature and docstring of what is under the cursor, or of the call it is in; F1 again scrolls the panel, Esc closes it |
 | F2 | census of the frame under the cursor (otherwise all frames) |
 | F3 | why is this expression empty |
 | Ctrl+N, F8 | new cell below, delete cell |
@@ -156,6 +164,7 @@ fallback key.
 | `resolve.py` | frame expression → census: live / sniffed / safe evaluation |
 | `complete.py` | context + census → completion items; Jedi for plain code |
 | `why.py` | step decomposition and hints |
+| `help.py` | kernel side: F1, the signature and docstring of an expression |
 | `indent.py` | indentation for Enter, Backspace, Tab and `else:`, from incomplete code |
 | `history.py` | undo/redo of cell operations, by stable cell id |
 | `search.py`, `searchbar.py` | matching and replacing across cells; the find bar |
