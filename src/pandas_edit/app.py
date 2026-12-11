@@ -1,0 +1,980 @@
+"""The editor: a notebook of `# %%` cells with census-backed completion."""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import os
+import re
+from typing import Any
+
+from dataclasses import dataclass
+
+from rich.console import Group
+from rich.table import Table
+from rich.text import Text
+from textual import events
+from textual.app import App, ComposeResult, SystemCommand
+from textual.binding import Binding
+from textual.containers import Vertical, VerticalScroll
+from textual.message import Message
+from textual.widget import Widget
+from textual.widgets import Footer, Header, Static, TextArea
+
+from . import cells as cellfile
+from .client import KernelClient, KernelError, find_python
+from .context import expr_before
+from .dialogs import FileNameDialog, QuitDialog
+from .history import (CellState, DeleteCell, History, InsertCell, JoinCells, Operation, SplitCell,
+                      join_texts, split_text)
+from .protocol import Completion, KernelGone
+from .searchbar import SearchBar
+
+MENU_ROWS = 12
+AUTO_KINDS = ("column", "value")
+
+
+@dataclass
+class Menu:
+    """A completion answer from the kernel."""
+
+    items: list[Completion]
+    title: str
+    kind: str  # the cursor context: column / value / attr / general
+    frag: str  # what has been typed of the thing being completed
+
+
+# --- completion menu -----------------------------------------------------------------
+
+
+class CompletionMenu(Widget):
+    """A list that floats over the editor. Never takes focus: the editor drives it."""
+
+    DEFAULT_CSS = """
+    CompletionMenu {
+        layer: overlay;
+        position: absolute;
+        width: auto;
+        min-width: 30;
+        max-width: 90;
+        height: auto;
+        background: $panel;
+        border: round $accent;
+        padding: 0 1;
+        display: none;
+    }
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.result: Menu | None = None
+        self.index = 0
+        self.top = 0
+
+    @property
+    def items(self) -> list[Completion]:
+        return self.result.items if self.result else []
+
+    @property
+    def visible(self) -> bool:
+        return self.display
+
+    def show(self, result: Menu, x: int, y: int) -> None:
+        self.result = result
+        self.index = 0
+        self.top = 0
+        rows = min(len(result.items), MENU_ROWS) + 3
+        screen_h = self.screen.size.height
+        if y + 1 + rows > screen_h and y - rows >= 0:
+            y = y - rows
+        else:
+            y = y + 1
+        self.styles.offset = (max(0, x - 2), max(0, y))
+        self.display = True
+        self.refresh(layout=True)
+
+    def hide(self) -> None:
+        self.display = False
+        self.result = None
+
+    def move(self, delta: int) -> None:
+        if not self.items:
+            return
+        self.index = (self.index + delta) % len(self.items)
+        if self.index < self.top:
+            self.top = self.index
+        elif self.index >= self.top + MENU_ROWS:
+            self.top = self.index - MENU_ROWS + 1
+        self.refresh()
+
+    @property
+    def selected(self) -> Completion | None:
+        return self.items[self.index] if self.items else None
+
+    def render(self) -> Text:
+        r = self.result
+        out = Text()
+        if r is None:
+            return out
+        if r.title:
+            out.append(r.title + "\n", style="dim italic")
+        if not r.items:
+            out.append("nothing to offer", style="dim")
+            return out
+        width = max(len(c.label) for c in r.items[: self.top + MENU_ROWS]) + 2
+        width = min(width, 48)
+        prev_group = r.items[self.top - 1].group if self.top else None
+        for i in range(self.top, min(len(r.items), self.top + MENU_ROWS)):
+            c = r.items[i]
+            if c.group != prev_group and c.group in ("sparse", "empty") :
+                out.append(f"── {c.group} " + "─" * 12 + "\n", style="dim")
+            prev_group = c.group
+            style = "reverse" if i == self.index else ""
+            label = c.label if len(c.label) <= width else c.label[: width - 1] + "…"
+            out.append(label.ljust(width), style=style + (" dim" if c.group == "empty" else ""))
+            out.append(" " + c.meta, style=("reverse " if i == self.index else "") + "dim")
+            out.append("\n")
+        more = len(r.items) - (self.top + MENU_ROWS)
+        if more > 0:
+            out.append(f"… {more} more", style="dim")
+        else:
+            out.rstrip()
+        return out
+
+
+# --- one cell ------------------------------------------------------------------------
+
+
+class CodeArea(TextArea):
+    """The editor of one cell. Knows when to ask for completion."""
+
+    class Navigate(Message):
+        def __init__(self, area: "CodeArea", direction: int) -> None:
+            super().__init__()
+            self.area = area
+            self.direction = direction
+
+    def __init__(self, text: str) -> None:
+        super().__init__(
+            text,
+            language="python",
+            theme="monokai",
+            soft_wrap=False,
+            tab_behavior="indent",
+            show_line_numbers=False,
+        )
+
+    @property
+    def menu(self) -> CompletionMenu:
+        return self.app.query_one(CompletionMenu)
+
+    @property
+    def cell(self) -> "Cell":
+        return self.parent  # type: ignore[return-value]
+
+    # navigation: up/down drive the menu, or leave the cell at its edges
+    def action_cursor_up(self, select: bool = False) -> None:
+        if self.menu.visible and not select:
+            self.menu.move(-1)
+        elif not select and self.cursor_location[0] == 0:
+            self.post_message(self.Navigate(self, -1))
+        else:
+            super().action_cursor_up(select)
+
+    def action_cursor_down(self, select: bool = False) -> None:
+        if self.menu.visible and not select:
+            self.menu.move(1)
+        elif not select and self.cursor_location[0] == self.document.line_count - 1:
+            self.post_message(self.Navigate(self, 1))
+        else:
+            super().action_cursor_down(select)
+
+    async def _on_key(self, event: events.Key) -> None:
+        menu = self.menu
+        if menu.visible:
+            if event.key in ("tab", "enter"):
+                event.stop()
+                event.prevent_default()
+                if menu.selected:
+                    self.accept(menu.selected)
+                menu.hide()
+                return
+            if event.key == "escape":
+                event.stop()
+                event.prevent_default()
+                menu.hide()
+                return
+            if event.key in ("pageup", "pagedown"):
+                event.stop()
+                event.prevent_default()
+                menu.move(-MENU_ROWS if event.key == "pageup" else MENU_ROWS)
+                return
+        if event.key == "escape":
+            event.stop()
+            event.prevent_default()
+            self.app.action_close_panel()
+            return
+        await super()._on_key(event)
+        if event.is_printable:
+            self.call_after_refresh(self.app.update_completion, self, False)  # type: ignore[attr-defined]
+
+    def action_delete_left(self) -> None:
+        super().action_delete_left()
+        if self.menu.visible:
+            self.call_after_refresh(self.app.update_completion, self, False)  # type: ignore[attr-defined]
+
+    def offset_of(self, location: tuple[int, int]) -> int:
+        row, col = location
+        lines = self.text.split("\n")
+        return sum(len(l) + 1 for l in lines[:row]) + col
+
+    def location_of(self, offset: int) -> tuple[int, int]:
+        before = self.text[:offset]
+        row = before.count("\n")
+        return row, offset - (before.rfind("\n") + 1)
+
+    def accept(self, c: Completion) -> None:
+        start = self.location_of(c.start)
+        self.replace(c.insert, start, self.cursor_location)
+
+
+class Cell(Vertical):
+    DEFAULT_CSS = """
+    Cell { height: auto; margin: 0 0 1 0; }
+    Cell > .header { height: 1; color: $text-muted; }
+    Cell CodeArea { height: auto; max-height: 30; border: tall $panel-lighten-1; }
+    Cell CodeArea:focus { border: tall $accent; }
+    Cell > .output { height: auto; padding: 0 1 0 2; }
+    Cell.running > .header { color: $warning; }
+    Cell.error > .header { color: $error; }
+    """
+
+    _ids = itertools.count(1)
+
+    def __init__(self, source: cellfile.CellSource, uid: int | None = None) -> None:
+        super().__init__()
+        self.uid = uid if uid is not None else next(Cell._ids)
+        self.title = source.title
+        self.count: int | None = None
+        self.outcome: dict | None = None  # the last run's answer from the kernel
+        self.area = CodeArea(source.code)
+        self.header = Static(classes="header")
+        self.output = Static(classes="output")
+        self.output.display = False
+
+    def compose(self) -> ComposeResult:
+        yield self.header
+        yield self.area
+        yield self.output
+
+    def on_mount(self) -> None:
+        if self.outcome is not None and self.count is not None:
+            self.show(self.outcome, self.count)  # a restored cell gets its output back
+        self.update_header()
+
+    def update_header(self, status: str = "") -> None:
+        n = f"[{self.count}]" if self.count is not None else "[ ]"
+        title = f" {self.title}" if self.title else ""
+        self.header.update(Text(f"{n}{title}  {status}".rstrip()))
+
+    def source(self) -> cellfile.CellSource:
+        return cellfile.CellSource(self.area.text, self.title)
+
+    def show(self, outcome: dict, count: int) -> None:
+        self.count = count
+        self.outcome = outcome
+        self.remove_class("running")
+        self.set_class(outcome.get("error") is not None, "error")
+        parts: list[Any] = []
+        if outcome.get("stdout"):
+            parts.append(Text(outcome["stdout"].rstrip("\n")))
+        if outcome.get("error"):
+            parts.append(Text(outcome["error"].rstrip("\n"), style="red"))
+        elif outcome.get("display"):
+            parts.append(render_display(outcome["display"]))
+        self.output.update(Group(*parts) if parts else "")
+        self.output.display = bool(parts)
+        self.update_header()
+
+
+def render_display(d: dict) -> Any:
+    """A cell's value, as the kernel formatted it."""
+    if d.get("type") != "frame":
+        return Text(d.get("text", ""))
+    rows, cols = d["shape"]
+    t = Table(show_edge=False, header_style="bold", caption=f"{rows:,} rows × {cols} columns",
+              caption_justify="left", caption_style="dim")
+    for n in d["index_names"]:
+        t.add_column(Text(n), style="dim")
+    for name, numeric in zip(d["columns"], d["numeric"]):
+        t.add_column(Text(name), justify="right" if numeric else "left")
+    for row in d["rows"]:
+        t.add_row(*[Text(x) for x in row])
+    return t
+
+
+# --- census and why panel ------------------------------------------------------------
+
+
+def render_census(c: dict) -> Any:
+    if c["kind"] == "error":
+        return Text(c["message"], style="red")
+    if c["kind"] == "frames":
+        if not c["frames"]:
+            return Text("No DataFrames yet: run a cell that loads one.", style="dim")
+        t = Table(title="DataFrames", title_justify="left", show_edge=False, header_style="bold")
+        t.add_column("name")
+        t.add_column("rows", justify="right")
+        t.add_column("cols", justify="right")
+        t.add_column("source")
+        for f in c["frames"]:
+            t.add_row(Text(f["name"]), f"{f['rows']:,}", str(f["cols"]), f["source"])
+        return Group(t, Text("\nF2 on a frame's name shows its census.", style="dim"))
+    t = Table(title=f"{c['name']} · {c['rows']:,} rows · {c['source']}", title_justify="left",
+              show_edge=False, header_style="bold")
+    t.add_column("column")
+    t.add_column("dtype")
+    t.add_column("null", justify="right")
+    t.add_column("top values / range")
+    for col in c["columns"]:
+        t.add_row(Text(col["name"]), col["dtype"], col["null"], Text(col["top"]),
+                  style="dim" if col["group"] == "empty" else "")
+    return t
+
+
+def render_why(w: dict) -> Any:
+    if "error" in w:
+        return Text(f"why: {w['error']}", style="red")
+    t = Table(title=f"why: {w['expr']}", title_justify="left", show_header=False, show_edge=False)
+    t.add_column(justify="right")
+    t.add_column()
+    t.add_column()
+    for i, s in enumerate(w["steps"]):
+        rows = f"{s['rows']:,}" if s["rows"] is not None else ("!" if s["error"] else "—")
+        mark = Text("◀ empty here", style="bold red") if i == w["empty_at"] else Text("")
+        t.add_row(rows, Text(s["source"]), mark)
+        if s["error"]:
+            t.add_row("", Text(s["error"], style="red"), "")
+    parts: list[Any] = [t]
+    if w["empty_at"] is None and all(s["error"] is None for s in w["steps"]):
+        parts.append(Text("\nnot empty: every step keeps rows", style="green"))
+    for h in w["hints"]:
+        parts.append(Text("  " + h, style="yellow"))
+    return Group(*parts)
+
+
+# --- the app -------------------------------------------------------------------------
+
+
+class PandasEdit(App):
+    TITLE = "pandas-edit"
+    CSS = """
+    Screen { layers: base overlay; }
+    #main { height: 1fr; }
+    #main > Horizontal { height: 1fr; }
+    #notebook { width: 1fr; padding: 0 1; }
+    #panel { width: 45%; border-left: tall $panel-lighten-1; padding: 0 1; display: none; }
+    """
+
+    BINDINGS = [
+        Binding("shift+enter", "shift_enter", "Run ▸ next", priority=True, key_display="⇧⏎/^R"),
+        Binding("ctrl+r", "run(True)", "Run ▸ next", priority=True, show=False),
+        Binding("ctrl+enter,ctrl+j", "ctrl_enter", "Run", priority=True, key_display="^⏎/^J"),
+        Binding("ctrl+shift+enter,alt+enter", "run_insert", "Run + new", priority=True, show=False),
+        Binding("f5", "run_all", "Run all", priority=True),
+        Binding("f4", "interrupt", "Interrupt", priority=True, show=False),
+        Binding("ctrl+space,ctrl+@", "complete", "Complete", priority=True),
+        Binding("f2", "census", "Census", priority=True),
+        Binding("f3", "why", "Why empty", priority=True),
+        Binding("ctrl+n", "new_cell", "New cell", priority=True),
+        Binding("f8", "delete_cell", "Delete cell", priority=True, show=False),
+        Binding("f9", "split_cell", "Split cell", priority=True, show=False),
+        Binding("f10", "join_cell", "Join with next", priority=True, show=False),
+        Binding("ctrl+f", "find(False)", "Find", priority=True),
+        Binding("ctrl+h", "find(True)", "Replace", priority=True, show=False),
+        Binding("alt+up", "focus_cell(-1)", "Prev cell", show=False, priority=True),
+        Binding("alt+down", "focus_cell(1)", "Next cell", show=False, priority=True),
+        Binding("ctrl+z", "undo", "Undo", priority=True, show=False),
+        Binding("ctrl+y,ctrl+shift+z", "redo", "Redo", priority=True, show=False),
+        Binding("ctrl+s", "save", "Save", priority=True),
+        Binding("ctrl+q", "quit", "Quit", priority=True),
+    ]
+
+    def __init__(self, path: str | None, python: str | None = None) -> None:
+        super().__init__()
+        self.path = path
+        self.base_dir = os.path.dirname(os.path.abspath(path)) if path else os.getcwd()
+        self.kernel = KernelClient(find_python(path, python), self.base_dir)
+        self.kernel_gen = 0  # increases with every (re)start: tells a crash from a restart
+        self._kernel_lock = asyncio.Lock()
+        self.lock = asyncio.Lock()  # one cell runs at a time
+        text = ""
+        if path and os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+        self.initial = cellfile.parse(text)
+        self.saved_text = cellfile.serialize(self.initial)  # what is on disk, as we would write it
+        self.history = History()  # cell operations; typing is undone per cell by the editors
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        with Vertical(id="main"):
+            from textual.containers import Horizontal
+
+            with Horizontal():
+                self.cell_list = [Cell(s) for s in self.initial]
+                yield VerticalScroll(*self.cell_list, id="notebook")
+                yield VerticalScroll(Static(id="panel-body"), id="panel")
+            yield SearchBar()
+        yield Footer(compact=True)
+        yield CompletionMenu()
+
+    def on_mount(self) -> None:
+        self.update_title()
+        self.cells()[0].area.focus()
+        self.run_worker(self._ensure_kernel(), group="kernel")
+
+    def on_unmount(self) -> None:
+        self.kernel.close()
+
+    # -- helpers -----------------------------------------------------------------------
+
+    def cells(self) -> list[Cell]:
+        """The cells in order. Kept by hand: removing a widget is asynchronous, a query may lag."""
+        return list(self.cell_list)
+
+    def sources(self) -> list[str]:
+        return [c.area.text for c in self.cells()]
+
+    def current(self) -> Cell | None:
+        f = self.focused
+        return f.parent if isinstance(f, CodeArea) else None  # type: ignore[return-value]
+
+    def notebook_text(self) -> str:
+        return cellfile.serialize([c.source() for c in self.cells()])
+
+    @property
+    def dirty(self) -> bool:
+        """Unsaved changes: the notebook differs from what was last loaded or saved."""
+        return self.notebook_text() != self.saved_text
+
+    def update_title(self) -> None:
+        name = os.path.basename(self.path) if self.path else "untitled"
+        kernel = self.kernel.info.label() if self.kernel.info and self.kernel.alive else "no kernel"
+        self.sub_title = name + (" •" if self.dirty else "") + "  —  " + kernel
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        self.update_title()
+
+    def on_code_area_navigate(self, msg: CodeArea.Navigate) -> None:
+        cells = self.cells()
+        i = cells.index(msg.area.cell)
+        j = i + msg.direction
+        if 0 <= j < len(cells):
+            area = cells[j].area
+            area.focus()
+            if msg.direction < 0:
+                last = area.document.line_count - 1
+                area.move_cursor((last, min(msg.area.cursor_location[1], len(area.document[last]))))
+            else:
+                area.move_cursor((0, min(msg.area.cursor_location[1], len(area.document[0]))))
+            cells[j].scroll_visible()
+
+    # -- completion --------------------------------------------------------------------
+
+    def update_completion(self, area: CodeArea, explicit: bool) -> None:
+        """Ask the kernel for completions, in the background: typing never waits.
+
+        One request at a time: while one is on its way, only the newest wish is kept,
+        and sent when the answer is in.
+        """
+        menu = self.query_one(CompletionMenu)
+        if not self.kernel.alive or self.cell_running:
+            if explicit:
+                x, y = area.cursor_screen_offset
+                title = "kernel busy: a cell is running (F4 interrupts)" if self.kernel.alive else "no kernel"
+                menu.show(Menu([], title, "general", ""), x, y)
+            return
+        if self._completing:
+            self._completion_wanted = (area, explicit or bool(self._completion_wanted and self._completion_wanted[1]))
+            return
+        self._completing = True
+        self.run_worker(self._complete(area, explicit), group="complete")
+
+    @property
+    def cell_running(self) -> bool:
+        return self.lock.locked()
+
+    _completing = False
+    _completion_wanted: tuple[CodeArea, bool] | None = None
+
+    async def _complete(self, area: CodeArea, explicit: bool) -> None:
+        menu = self.query_one(CompletionMenu)
+        row, col = area.cursor_location
+        text = area.text
+        try:
+            r = await asyncio.to_thread(self.kernel.request, "complete", text=text, cursor=area.offset_of((row, col)),
+                                        line=row, column=col, sources=self.sources())
+        except (KernelError, KernelGone) as e:  # completion must never break typing
+            self.log.error(f"completion failed: {e!r}")
+            r = None
+        finally:
+            self._completing = False
+        wanted, self._completion_wanted = self._completion_wanted, None
+        if wanted is not None:  # typed on meanwhile: ask again for the current text
+            self.update_completion(*wanted)
+            return
+        if r is None or area.text != text or area.cursor_location != (row, col) or self.focused is not area:
+            if r is None:
+                menu.hide()
+            return
+        result = Menu([Completion(**i) for i in r["items"]], r["title"], r["kind"], r["frag"])
+        if not (explicit or menu.visible or result.kind in AUTO_KINDS) or (not result.items and not explicit):
+            menu.hide()
+            return
+        x, y = area.cursor_screen_offset
+        menu.show(result, x - len(result.frag), y)
+
+    def action_complete(self) -> None:
+        f = self.focused
+        if isinstance(f, CodeArea):
+            self.update_completion(f, True)
+
+    # -- running -----------------------------------------------------------------------
+
+    async def run_cell(self, cell: Cell) -> bool:
+        async with self.lock:
+            if not await self._ensure_kernel():
+                return False
+            cell.add_class("running")
+            cell.update_header("running…")
+            gen = self.kernel_gen
+            try:
+                out = await asyncio.to_thread(self.kernel.request, "run", code=cell.area.text, sources=self.sources())
+            except KernelGone:
+                if gen != self.kernel_gen:
+                    error = "The kernel was restarted while this cell ran."
+                else:
+                    detail = self.kernel.drain_stderr().strip()
+                    error = ("The kernel died while running this cell" + (f":\n{detail}" if detail else ".")
+                             + "\nA new kernel is starting: variables from earlier cells are gone.")
+                    self.run_worker(self._restart_kernel(announce=False), group="kernel")
+                out = {"stdout": "", "error": error, "display": None, "count": cell.count}
+            except KernelError as e:
+                out = {"stdout": "", "error": str(e), "display": None, "count": cell.count}
+            stray = self.kernel.drain_stderr()  # output written around the capture, e.g. by C code
+            if stray:
+                out["stdout"] = (out.get("stdout") or "") + stray
+            cell.show(out, out["count"])
+            return out["error"] is None
+
+    # -- the kernel ----------------------------------------------------------------------
+
+    async def _ensure_kernel(self) -> bool:
+        async with self._kernel_lock:
+            if self.kernel.alive:
+                return True
+            try:
+                await asyncio.to_thread(self.kernel.start)
+            except Exception as e:  # noqa: BLE001 — shown to the user
+                self.notify(f"The kernel did not start ({self.kernel.python}): {e}", severity="error", timeout=15)
+                return False
+            self.kernel_gen += 1
+            self.update_title()
+            return True
+
+    async def _restart_kernel(self, announce: bool = True) -> None:
+        async with self._kernel_lock:
+            self.kernel_gen += 1
+            try:
+                await asyncio.to_thread(self.kernel.restart)
+            except Exception as e:  # noqa: BLE001
+                self.notify(f"The kernel did not start: {e}", severity="error", timeout=15)
+            self.update_title()
+            for c in self.cells():
+                c.count = None  # the old counts referred to the old kernel
+                c.update_header()
+        if announce:
+            self.notify("Kernel restarted: variables are gone")
+
+    def action_interrupt(self) -> None:
+        if not self.cell_running:
+            self.notify("Nothing is running")
+            return
+        self.kernel.interrupt()
+        gen = self.kernel_gen
+
+        def still_running() -> None:
+            if self.cell_running and gen == self.kernel_gen:
+                self.notify("Still running: restart the kernel from the command palette (Ctrl+P)",
+                            severity="warning", timeout=8)
+
+        self.set_timer(3, still_running)
+
+    # Runs happen in workers, not in the action itself: Textual handles the app's actions
+    # one after another, so an action awaiting a long run would hold back every other key, F4 too.
+
+    async def action_run(self, advance: bool) -> None:
+        cell = self.current()
+        if cell is None:
+            return
+        self.query_one(CompletionMenu).hide()
+        if advance:
+            self._advance(cell)
+        self.run_worker(self.run_cell(cell), group="run")
+
+    async def action_run_insert(self) -> None:
+        cell = self.current()
+        if cell is None:
+            return
+        new = await self._insert_after(cell)
+        new.area.focus()
+        self.run_worker(self.run_cell(cell), group="run")
+
+    async def action_run_all(self) -> None:
+        async def run_all() -> None:
+            for cell in self.cells():
+                if not await self.run_cell(cell):
+                    cell.scroll_visible()
+                    break
+
+        self.run_worker(run_all(), group="run")
+
+    def _advance(self, cell: Cell) -> None:
+        cells = self.cells()
+        i = cells.index(cell)
+        if i + 1 < len(cells):
+            cells[i + 1].area.focus()
+            cells[i + 1].scroll_visible()
+        else:
+            self.call_later(self._append_and_focus, cell)
+
+    async def _append_and_focus(self, cell: Cell) -> None:
+        new = await self._insert_after(cell)
+        new.area.focus()
+
+    async def _insert_after(self, cell: Cell) -> Cell:
+        before = self.snapshot()
+        new = Cell(cellfile.CellSource(""))
+        await self._mount_cell(new, after=cell)
+        self.record(InsertCell("insert cell", before, cid=new.uid, after_cid=cell.uid))
+        new.scroll_visible()
+        return new
+
+    async def action_new_cell(self) -> None:
+        cell = self.current() or self.cells()[-1]
+        new = await self._insert_after(cell)
+        new.area.focus()
+
+    async def action_delete_cell(self) -> None:
+        cell = self.current()
+        cells = self.cells()
+        if cell is None or len(cells) == 1:
+            return
+        i = cells.index(cell)
+        op = DeleteCell("delete cell", self.snapshot(), cid=cell.uid, state=self.cell_state(cell.uid),
+                        after_cid=cells[i - 1].uid if i else None)
+        self.remove_cell(cell.uid)
+        self.record(op)
+        self.notify("Cell deleted · Ctrl+Z restores it")
+
+    def action_split_cell(self) -> None:
+        """Cut the cell at the cursor; the part from the cursor on becomes a new cell below."""
+        cell = self.current()
+        if cell is None:
+            return
+        area = cell.area
+        offset = area.offset_of(min(area.selection))
+        parts = split_text(area.text, offset)
+        if parts is None:
+            self.notify("Put the cursor inside the code to split it (Ctrl+N adds an empty cell)")
+            return
+        upper, lower = parts
+        op = SplitCell("split cell", self.snapshot(), cid=cell.uid, old_text=area.text, upper=upper,
+                       new_cid=next(Cell._ids), lower=CellState(lower))
+        self.set_cell_text(cell.uid, upper)
+        self.insert_cell(op.new_cid, op.lower, cell.uid)
+        self.record(op)
+        new = self._cell(op.new_cid)
+        self.call_after_refresh(new.area.move_cursor, (0, 0))
+
+    def action_join_cell(self) -> None:
+        """Append the cell below to the current one."""
+        cell = self.current()
+        cells = self.cells()
+        if cell is None:
+            return
+        i = cells.index(cell)
+        if i + 1 >= len(cells):
+            self.notify("No cell below to join")
+            return
+        below = cells[i + 1]
+        joined, at = join_texts(cell.area.text, below.area.text)
+        op = JoinCells("join cells", self.snapshot(), cid=cell.uid, old_text=cell.area.text, joined=joined,
+                       other=below.uid, other_state=self.cell_state(below.uid))
+        self.remove_cell(below.uid)
+        self.set_cell_text(cell.uid, joined)
+        self.record(op)
+        cell.area.focus()
+        cell.area.move_cursor(cell.area.location_of(at))
+
+    # -- notebook-level undo ---------------------------------------------------------------
+
+    def record(self, op: Operation) -> None:
+        op.after = self.snapshot()
+        self.history.record(op)
+        self.update_title()
+
+    def action_undo(self) -> None:
+        """Undo a cell operation if nothing changed since it, or if this cell has no edits to undo.
+
+        Otherwise undo typing in the focused cell (or input field).
+        """
+        area = self.focused if isinstance(self.focused, CodeArea) else None
+        typing_to_undo = area is not None and bool(area.history.undo_stack)
+        if self.history.can_undo(self, fresh_only=True) or (
+            self.history.can_undo(self, fresh_only=False) and not typing_to_undo and area is not None
+        ):
+            op, warning = self.history.undo(self)
+            self._after_history("undone", op, warning)
+        elif hasattr(self.focused, "action_undo"):
+            self.focused.action_undo()  # type: ignore[union-attr]
+
+    def action_redo(self) -> None:
+        if self.history.can_redo(self):
+            op, warning = self.history.redo(self)
+            self._after_history("redone", op, warning)
+        elif hasattr(self.focused, "action_redo"):
+            self.focused.action_redo()  # type: ignore[union-attr]
+
+    def _after_history(self, verb: str, op: Operation, warning: str | None) -> None:
+        self.update_title()
+        self.notify(f"{verb}: {op.label}" + (f" ({warning})" if warning else ""),
+                    severity="warning" if warning else "information")
+
+    def get_system_commands(self, screen):  # the command palette, Ctrl+P
+        yield from super().get_system_commands(screen)
+        yield SystemCommand("Restart kernel", f"Fresh Python process ({self.kernel.python}); variables are lost",
+                            lambda: self.run_worker(self._restart_kernel(), group="kernel"))
+        if self.cell_running:
+            yield SystemCommand("Interrupt kernel", "F4: stop the running cell", self.action_interrupt)
+        if self.history.undo_stack:
+            op = self.history.undo_stack[-1]
+            yield SystemCommand(f"Undo {op.label}", "Undo the last cell operation",
+                                lambda: self._after_history("undone", *self.history.undo(self)))
+        if self.current() is not None:
+            yield SystemCommand("Split cell at cursor", "F9", self.action_split_cell)
+            yield SystemCommand("Join with the cell below", "F10", self.action_join_cell)
+        if self.history.redo_stack:
+            op = self.history.redo_stack[-1]
+            yield SystemCommand(f"Redo {op.label}", "Redo the last undone cell operation",
+                                lambda: self._after_history("redone", *self.history.redo(self)))
+
+    # the Notebook protocol of history.py
+
+    def cell_ids(self) -> list[int]:
+        return [c.uid for c in self.cell_list]
+
+    def _cell(self, cid: int) -> Cell:
+        return next(c for c in self.cell_list if c.uid == cid)
+
+    def cell_state(self, cid: int) -> CellState:
+        c = self._cell(cid)
+        return CellState(c.area.text, c.title, c.outcome, c.count)
+
+    def cell_text(self, cid: int) -> str:
+        return self._cell(cid).area.text
+
+    def set_cell_text(self, cid: int, text: str) -> None:
+        area = self._cell(cid).area
+        area.replace(text, (0, 0), area.location_of(len(area.text)))
+
+    def insert_cell(self, cid: int, state: CellState, after: int | None) -> None:
+        new = Cell(cellfile.CellSource(state.code, state.title), uid=cid)
+        new.outcome, new.count = state.outcome, state.count
+        self._mount_cell(new, after=self._cell(after) if after is not None else None)
+        self.call_after_refresh(new.area.focus)
+        self.call_after_refresh(new.scroll_visible)
+
+    def remove_cell(self, cid: int) -> None:
+        cell = self._cell(cid)
+        i = self.cell_list.index(cell)
+        self.cell_list.remove(cell)
+        if self.focused is not None and cell in self.focused.ancestors_with_self and self.cell_list:
+            self.cell_list[min(i, len(self.cell_list) - 1)].area.focus()
+        cell.remove()
+
+    def snapshot(self) -> str:
+        return self.notebook_text()
+
+    def _mount_cell(self, new: Cell, after: Cell | None):
+        """Mount `new` after `after`, or first when None. Updates the cell list at once."""
+        notebook = self.query_one("#notebook")
+        if after is None:
+            first = self.cell_list[0] if self.cell_list else None
+            self.cell_list.insert(0, new)
+            return notebook.mount(new, before=first) if first else notebook.mount(new)
+        self.cell_list.insert(self.cell_list.index(after) + 1, new)
+        return notebook.mount(new, after=after)
+
+    def action_focus_cell(self, delta: int) -> None:
+        cells = self.cells()
+        cell = self.current()
+        i = cells.index(cell) if cell else 0
+        j = max(0, min(len(cells) - 1, i + delta))
+        cells[j].area.focus()
+        cells[j].scroll_visible()
+
+    def action_find(self, replace: bool) -> None:
+        self.query_one(CompletionMenu).hide()
+        self.query_one(SearchBar).open(replace)
+
+    def _in_search_bar(self) -> bool:
+        bar = self.query_one(SearchBar)
+        return bool(bar.display and self.focused is not None and bar in self.focused.ancestors)
+
+    async def action_ctrl_enter(self) -> None:
+        """Run in a cell; replace all in the find bar."""
+        if self._in_search_bar():
+            self.query_one(SearchBar).action_replace_all()
+        else:
+            await self.action_run(False)
+
+    async def action_shift_enter(self) -> None:
+        """Run ▸ next in a cell; previous match in the find bar."""
+        if self._in_search_bar():
+            self.query_one(SearchBar).action_step(-1)
+        else:
+            await self.action_run(True)
+
+    def action_save(self) -> None:
+        if self.path:
+            self._write(self.path)
+        else:
+            self.push_screen(FileNameDialog(), self._save_as)
+
+    def _save_as(self, name: str | None, then_quit: bool = False) -> None:
+        if not name:
+            return
+        path = os.path.abspath(os.path.expanduser(name))
+        if os.path.exists(path):
+            self.notify(f"{name} exists already: choose another name", severity="warning")
+            return
+        self.path = path
+        self._write(path)
+        if then_quit:
+            self.exit()
+
+    def _write(self, path: str) -> None:
+        text = self.notebook_text()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        self.saved_text = text
+        self.update_title()
+        self.notify(f"saved {os.path.basename(path)}")
+
+    async def action_quit(self) -> None:
+        """Every way of quitting (Ctrl+Q, the command palette) comes through here."""
+        if not self.dirty:
+            self.exit()
+            return
+        name = os.path.basename(self.path) if self.path else "this untitled notebook"
+        self.push_screen(QuitDialog(name), self._after_quit_dialog)
+
+    def _after_quit_dialog(self, choice: str | None) -> None:
+        if choice == "discard":
+            self.exit()
+        elif choice == "save":
+            if self.path:
+                self._write(self.path)
+                self.exit()
+            else:
+                self.push_screen(FileNameDialog(), lambda name: self._save_as(name, then_quit=True))
+
+    # -- panel: census and why ---------------------------------------------------------
+
+    def show_panel(self, renderable: Any) -> None:
+        self.query_one("#panel-body", Static).update(renderable)
+        self.query_one("#panel").display = True
+
+    def action_close_panel(self) -> None:
+        self.query_one("#panel").display = False
+
+    def _expr_at_cursor(self, area: CodeArea) -> str | None:
+        row, col = area.cursor_location
+        line = area.document[row]
+        m = re.match(r"[A-Za-z0-9_]*", line[col:])
+        end = col + (m.end() if m else 0)
+        return expr_before(line, end)
+
+    def action_census(self) -> None:
+        area = self.focused if isinstance(self.focused, CodeArea) else None
+        expr = self._expr_at_cursor(area) if area else None
+        self._ask_kernel_for_panel("census", render_census, expr=expr)
+
+    def action_why(self) -> None:
+        area = self.focused if isinstance(self.focused, CodeArea) else None
+        if area is None:
+            return
+        expr = area.selected_text.strip() or area.document[area.cursor_location[0]].strip()
+        expr = re.sub(r"^[A-Za-z_]\w*\s*=(?!=)\s*", "", expr)  # `x = <expr>`: explain the expr
+        if expr:
+            self._ask_kernel_for_panel("why", render_why, expr=expr)
+
+    def _ask_kernel_for_panel(self, op: str, render, **args: Any) -> None:
+        if not self.kernel.alive or self.cell_running:
+            self.notify("The kernel is busy: a cell is running (F4 interrupts)" if self.kernel.alive else "No kernel")
+            return
+
+        async def ask() -> None:
+            try:
+                result = await asyncio.to_thread(self.kernel.request, op, sources=self.sources(), **args)
+            except (KernelError, KernelGone) as e:
+                self.show_panel(Text(f"{op}: {e}", style="red"))
+                return
+            self.show_panel(render(result))
+
+        self.show_panel(Text("asking the kernel …", style="dim"))
+        self.run_worker(ask(), group="panel", exclusive=True)
+
+
+def main() -> None:
+    import argparse
+
+    p = argparse.ArgumentParser(prog="pandas-edit", description="A terminal notebook for pandas.")
+    p.add_argument("file", nargs="?", help="a .py file in # %% cell format (created on save)")
+    p.add_argument("--python", help="interpreter or venv for the kernel "
+                   "(default: $VIRTUAL_ENV, else the nearest .venv above the notebook, else this Python)")
+    p.add_argument("--keys", action="store_true", help="show the keys this terminal reports, then exit")
+    args = p.parse_args()
+    if args.keys:
+        KeyProbe().run()
+        return
+    app = PandasEdit(args.file, args.python)
+    try:
+        app.run()
+    finally:
+        app.kernel.close()
+
+
+class KeyProbe(App):
+    """Shows what the terminal reports for each key, to find which bindings it can send."""
+
+    TITLE = "pandas-edit --keys"
+    BINDINGS = [Binding("ctrl+q", "quit", "Quit", priority=True)]
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static(
+            "Press Shift+Enter, Ctrl+Enter, Ctrl+Shift+Enter, Ctrl+Space …  "
+            "If Shift+Enter shows up as plain 'enter', the terminal cannot send it.\n",
+            id="intro",
+        )
+        yield VerticalScroll(id="log")
+        yield Footer()
+
+    async def on_key(self, event: events.Key) -> None:
+        event.stop()
+        log = self.query_one("#log")
+        await log.mount(Static(Text(f"key={event.key!r:24} character={event.character!r}")))
+        log.scroll_end(animate=False)

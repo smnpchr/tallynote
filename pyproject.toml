@@ -1,0 +1,25 @@
+[project]
+name = "pandas-edit"
+version = "0.1.0"
+description = "A terminal notebook for pandas with completion from the data itself"
+authors = [
+    { name = "smnpchr", email = "219505493+smnpchr@users.noreply.github.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "jedi>=0.20.2",
+    "pandas>=3.1.2",
+    "textual[syntax]>=8.2.8",
+]
+
+[project.scripts]
+pandas-edit = "pandas_edit.app:main"
+
+[build-system]
+requires = ["uv_build>=0.11.26,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

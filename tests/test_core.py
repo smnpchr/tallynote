@@ -1,0 +1,243 @@
+import os
+
+import pandas as pd
+import pytest
+
+from pandas_edit.cells import parse, serialize
+from pandas_edit.complete import complete
+from pandas_edit.context import analyse
+from pandas_edit.resolve import Resolver, Unsafe, check_safe
+from pandas_edit.why import why
+
+SAMPLES = os.path.join(os.path.dirname(__file__), "..", "samples")
+
+
+@pytest.fixture
+def ns():
+    df = pd.DataFrame(
+        {
+            "country": ["DE", "DE", "AT", "CH", "DE", None],
+            "status": ["active", "closed", "active", "pending", "active", "active"],
+            "amount": [10.0, 20.0, 5.0, 7.5, 3.0, 1.0],
+            "order date": pd.to_datetime(["2024-01-01"] * 6),
+            "empty": [None] * 6,
+            "year": [2020, 2021, 2020, 2022, 2020, 2021],
+        }
+    )
+    other = pd.DataFrame({"country": ["DE"], "capital": ["Berlin"]})
+    return {"pd": pd, "df": df, "other": other}
+
+
+def ctx(code):
+    return analyse(code, len(code))
+
+
+def run(code, ns, sources=None, base_dir=None):
+    r = Resolver(ns, sources, base_dir)
+    lines = code.split("\n")
+    return complete(code, len(code), r, line=len(lines) - 1, column=len(lines[-1]))
+
+
+def labels(res):
+    return [c.label for c in res.items]
+
+
+# -- context -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "code,kind,frames,column",
+    [
+        ('df["', "column", ["df"], None),
+        ("df['cou", "column", ["df"], None),
+        ('df[["country", "', "column", ["df"], None),
+        ('df.loc[:, "', "column", ["df"], None),
+        ('df.loc[df.amount > 3, ["a", "', "column", ["df"], None),
+        ('df.groupby("', "column", ["df"], None),
+        ('df.groupby(["country", "', "column", ["df"], None),
+        ('df.sort_values(by="', "column", ["df"], None),
+        ('df.dropna(subset=["', "column", ["df"], None),
+        ('df.rename(columns={"', "column", ["df"], None),
+        ('df.agg(total=("', "column", ["df"], None),
+        ('df[df["country"] == "', "value", ["df"], "country"),
+        ('df[df.status != "', "value", ["df"], "status"),
+        ('df[df["status"].isin(["active", "', "value", ["df"], "status"),
+        ('df.query("status == \'', "value", ["df"], "status"),
+        ('df.query("status in [\'', "value", ["df"], "status"),
+        ('df.query("amount > 3 and sta', "column", ["df"], None),
+        ('df.merge(other, on="', "column", ["df", "other"], None),
+        ('pd.merge(df, other, on="', "column", ["df", "other"], None),
+        ("df.sta", "attr", ["df"], None),
+        ("df[df.status == ", "value", ["df"], "status"),
+        ('df.groupby("country")["', "column", ['df.groupby("country")'], None),
+    ],
+)
+def test_context(code, kind, frames, column):
+    c = ctx(code)
+    assert c.kind == kind
+    assert c.frames == frames
+    assert c.column == column
+
+
+@pytest.mark.parametrize(
+    "code",
+    ['df.rename(columns={"a": "', 'df.agg("', 'print("', 'x = "', 'df.groupby("a").sum("'],
+)
+def test_no_data_context(code):
+    assert ctx(code).kind == "general"
+
+
+def test_usecols_reads_the_file_header():
+    c = ctx('pd.read_csv("orders.csv", usecols=["')
+    assert c.kind == "column" and c.file_read[:2] == ("read_csv", "orders.csv")
+
+
+# -- completion -----------------------------------------------------------------------
+
+
+def test_columns_ranked_populated_first(ns):
+    res = run('df["', ns)
+    assert labels(res)[-1] == "empty"
+    assert res.items[0].insert == 'country"'
+    assert "17% null" in res.items[0].meta
+
+
+def test_columns_do_not_add_a_second_closing_quote(ns):
+    r = Resolver(ns)
+    code = 'df["co"]'
+    res = complete(code, 6, r, line=0, column=6)
+    assert res.items[0].insert == "country"
+
+
+def test_values_with_counts(ns):
+    res = run('df[df["country"] == "', ns)
+    assert labels(res) == ["DE", "AT", "CH"]
+    assert res.items[0].meta == "3 ×"
+
+
+def test_values_filtered_by_fragment(ns):
+    assert labels(run('df[df.status == "pe', ns)) == ["pending"]
+
+
+def test_values_without_quotes_are_literals(ns):
+    res = run("df[df.year == ", ns)
+    assert [c.insert for c in res.items] == ["2020", "2021", "2022"]
+
+
+def test_quoted_value_on_int_column_says_so(ns):
+    res = run('df[df.year == "', ns)
+    assert not res.items and "drop the quotes" in res.title
+
+
+def test_query_backticks_names_with_spaces(ns):
+    res = run('df.query("ord', ns)
+    assert res.items[0].insert == "`order date`"
+
+
+def test_query_values(ns):
+    assert labels(run("df.query(\"status == '", ns)) == ["active", "closed", "pending"]
+
+
+def test_merge_offers_shared_columns_only(ns):
+    assert labels(run('df.merge(other, on="', ns)) == ["country"]
+
+
+def test_chain_is_evaluated(ns):
+    res = run('df.assign(total=df.amount * 2)["', ns)
+    assert "total" in labels(res)
+
+
+def test_attribute_completion_mixes_columns_and_methods(ns):
+    res = run("df.sta", ns)
+    assert labels(res)[0] == "status"
+    assert "stack" in labels(res)
+
+
+def test_unrun_read_csv_is_sniffed(ns):
+    src = 'orders = pd.read_csv("orders.csv")'
+    res = run('orders["', {"pd": pd}, [src], SAMPLES)
+    assert "country" in labels(res)
+    assert "sniffed" in res.title
+
+
+def test_unrun_derived_frame_is_inferred():
+    srcs = ['orders = pd.read_csv("orders.csv")\ncustomers = pd.read_csv("customers.csv")',
+            'joined = orders.merge(customers, on="customer_id")']
+    res = run('joined["', {"pd": pd}, srcs, SAMPLES)
+    assert {"country", "segment"} <= set(labels(res))
+
+
+def test_usecols_completion(ns):
+    res = run('pd.read_csv("orders.csv", usecols=["', {"pd": pd}, [], SAMPLES)
+    assert "order date" in labels(res)
+
+
+def test_unsafe_chain_is_not_evaluated():
+    import ast
+
+    with pytest.raises(Unsafe):
+        check_safe(ast.parse('df.to_csv("x")', mode="eval"))
+    with pytest.raises(Unsafe):
+        check_safe(ast.parse("os.system('x')", mode="eval"))
+
+
+# -- why ------------------------------------------------------------------------------
+
+
+def test_why_finds_the_emptying_step(ns):
+    w = why('df[df.country == "DE"].query("amount > 5 and status == \'pending\'")', Resolver(ns))
+    rows = [s.rows for s in w.steps]
+    assert rows == [6, 3, 2, 0]
+    assert w.empty_at == 3
+    assert any("status before this step" in h for h in w.hints)
+
+
+def test_why_splits_masks_and_suggests(ns):
+    w = why('df[(df.amount > 1) & (df["country"] == "de")]', Resolver(ns))
+    assert [s.rows for s in w.steps] == [6, 5, 0]
+    assert any("did you mean 'DE'" in h for h in w.hints)
+
+
+# -- cells ----------------------------------------------------------------------------
+
+
+def test_percent_format_roundtrip():
+    text = "import x\n\n# %% Load\na = 1\n\n# %%\nb = 2\n"
+    cells = parse(text)
+    assert [c.code for c in cells] == ["import x", "a = 1", "b = 2"]
+    assert cells[1].title == "Load"
+    assert parse(serialize(cells)) == cells
+
+
+def test_why_reports_the_value_missing_after_earlier_conjuncts(ns):
+    w = why('df[(df.country == "AT") & (df.status == "pending")]', Resolver(ns))
+    assert w.empty_at == 2
+    assert w.hints == ["status before this step: 'active' 1"]
+
+
+def test_why_says_when_values_do_not_cooccur(ns):
+    w = why('df[df.status.eq("pending") & (df.year == 2020)]', Resolver(ns))
+    assert [s.rows for s in w.steps] == [6, 1, 0]
+    assert "year before this step: 2022 1" in w.hints[0]
+
+
+def test_kernel_returns_last_value_and_clean_traceback():
+    from pandas_edit.kernel import Kernel
+
+    k = Kernel()
+    out = k.run("x = 2\nprint('hi')\nx + 1")
+    assert out.stdout == "hi\n" and out.value == 3
+    err = k.run("1/0")
+    assert "ZeroDivisionError" in err.error and "kernel.py" not in err.error
+
+
+def test_large_frames_rank_columns_from_a_sample(monkeypatch):
+    import pandas_edit.census as census_mod
+
+    monkeypatch.setattr(census_mod, "SAMPLE_ROWS", 10)
+    df = pd.DataFrame({"a": range(100), "b": [None] * 100, "c": [None] * 90 + [1.0] * 10})
+    c = census_mod.FrameCensus.of(df)
+    assert c.columns["a"].group == "populated"
+    assert c.columns["b"].group == "empty"
+    assert c.columns["b"].describe() == "object · ≈100% null"
+    assert c.stats("c").nulls == 90 and c.stats("c").min == 1.0

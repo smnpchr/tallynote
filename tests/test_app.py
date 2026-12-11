@@ -1,0 +1,268 @@
+"""UI tests: drive the app headlessly with Textual's pilot."""
+
+import asyncio
+import os
+import shutil
+
+import pytest
+
+from pandas_edit.app import PandasEdit
+
+DEMO = os.path.join(os.path.dirname(__file__), "..", "samples", "demo.py")
+
+
+def drive(path, script):
+    async def run():
+        app = PandasEdit(path)
+        async with app.run_test(size=(120, 35)) as pilot:
+            await script(app, pilot)
+            return app.is_running
+
+    return asyncio.run(run())
+
+
+@pytest.fixture
+def nb(tmp_path):
+    path = tmp_path / "nb.py"
+    shutil.copy(DEMO, path)
+    for data in ("orders.csv", "customers.csv"):  # the kernel runs in the notebook's folder
+        shutil.copy(os.path.join(os.path.dirname(DEMO), data), tmp_path / data)
+    return str(path)
+
+
+async def edit_and_quit(app, pilot, *keys):
+    await pilot.press("x", "ctrl+q")
+    await pilot.pause()
+    assert type(app.screen).__name__ == "QuitDialog"
+    for k in keys:
+        await pilot.press(k)
+        await pilot.pause()
+
+
+def test_quit_without_changes_needs_no_confirmation(nb):
+    async def script(app, pilot):
+        await pilot.press("ctrl+q")
+        await pilot.pause()
+
+    assert drive(nb, script) is False
+
+
+def test_escape_keeps_editing(nb):
+    assert drive(nb, lambda app, p: edit_and_quit(app, p, "escape")) is True
+
+
+def test_q_quits_without_saving(nb):
+    before = open(nb).read()
+    assert drive(nb, lambda app, p: edit_and_quit(app, p, "q")) is False
+    assert open(nb).read() == before
+
+
+@pytest.mark.parametrize("key", ["s", "enter"])
+def test_save_and_quit(nb, key):
+    assert drive(nb, lambda app, p: edit_and_quit(app, p, key)) is False
+    assert "ximport pandas" in open(nb).read()
+
+
+def test_undo_back_to_saved_state_is_not_unsaved(nb):
+    async def script(app, pilot):
+        await pilot.press("x")
+        assert app.dirty
+        await pilot.press("ctrl+z")
+        assert not app.dirty
+
+    drive(nb, script)
+
+
+def test_untitled_notebook_asks_for_a_name(tmp_path):
+    target = tmp_path / "fresh"
+
+    async def script(app, pilot):
+        await pilot.press("a", "ctrl+q")
+        await pilot.pause()
+        await pilot.press("s")
+        await pilot.pause()
+        app.screen.query_one("#name").value = str(target)
+        await pilot.press("enter")
+        await pilot.pause()
+
+    assert drive(None, script) is False
+    assert open(str(target) + ".py").read() == "# %%\na\n"
+
+
+def texts(app):
+    return [c.area.text for c in app.cells()]
+
+
+def test_deleted_cell_comes_back_with_its_output(nb):
+    async def script(app, pilot):
+        await pilot.press("ctrl+j")  # run cell 1 so it has output
+        await pilot.pause(0.3)
+        app.cells()[1].area.focus()
+        await pilot.pause()
+        await pilot.press("ctrl+j")
+        await pilot.pause(0.3)
+        original = texts(app)
+        await pilot.press("f8")
+        await pilot.pause()
+        assert len(app.cells()) == 2
+        await pilot.press("ctrl+z")
+        await pilot.pause()
+        assert texts(app) == original
+        restored = app.cells()[1]
+        assert restored.count == 2 and restored.output.display
+        assert app.focused is restored.area
+        await pilot.press("ctrl+y")
+        await pilot.pause()
+        assert len(app.cells()) == 2
+
+    drive(nb, script)
+
+
+def test_typing_is_undone_before_an_older_cell_operation(nb):
+    async def script(app, pilot):
+        app.cells()[1].area.focus()
+        await pilot.press("f8")
+        await pilot.pause()
+        await pilot.press("a")  # now in the cell that followed: typing since the delete
+        await pilot.pause()
+        await pilot.press("ctrl+z")  # undoes the typing
+        await pilot.pause()
+        assert len(app.cells()) == 2 and not app.focused.text.startswith("a")
+        await pilot.press("ctrl+z")  # nothing left to undo in this cell: restores the deleted one
+        await pilot.pause()
+        assert len(app.cells()) == 3
+
+    drive(nb, script)
+
+
+def test_replace_all_undone_in_one_step(nb):
+    async def script(app, pilot):
+        original = texts(app)
+        await pilot.press("ctrl+h", *"orders", "tab", *"sales", "ctrl+enter")
+        await pilot.pause()
+        assert "orders" not in "".join(texts(app))
+        await pilot.press("ctrl+z")  # still in the find bar
+        await pilot.pause()
+        assert texts(app) == original
+
+    drive(nb, script)
+
+
+def test_undo_of_an_inserted_cell(nb):
+    async def script(app, pilot):
+        await pilot.press("ctrl+n")
+        await pilot.pause()
+        assert len(app.cells()) == 4
+        await pilot.press("ctrl+z")
+        await pilot.pause()
+        assert len(app.cells()) == 3
+        assert not app.dirty
+
+    drive(nb, script)
+
+
+def test_split_and_join_with_undo(nb):
+    async def script(app, pilot):
+        original = texts(app)
+        area = app.cells()[0].area
+        area.focus()
+        area.move_cursor((2, 0))  # the line "orders = pd.read_csv(...)"
+        await pilot.press("f9")
+        await pilot.pause()
+        t = texts(app)
+        assert len(t) == 4
+        assert t[0] == "import pandas as pd" and t[1].startswith("orders = pd.read_csv")
+        assert app.focused is app.cells()[1].area and app.focused.cursor_location == (0, 0)
+        await pilot.press("ctrl+z")
+        await pilot.pause()
+        assert texts(app) == original
+
+        app.cells()[1].area.focus()
+        await pilot.press("f10")  # join "Join" with "Explore"
+        await pilot.pause()
+        t = texts(app)
+        assert len(t) == 2 and t[1].endswith('joined.groupby("country")["amount"].sum()')
+        assert app.focused.cursor_location == (2, 0)  # at the start of the joined-in code
+        await pilot.press("ctrl+z")
+        await pilot.pause()
+        assert texts(app) == original
+        assert [c.title for c in app.cells()] == ["Load", "Join", "Explore"]
+        await pilot.press("ctrl+y")
+        await pilot.pause()
+        assert len(app.cells()) == 2
+
+    drive(nb, script)
+
+
+def test_split_at_the_edge_and_join_at_the_end_do_nothing(nb):
+    async def script(app, pilot):
+        app.cells()[0].area.move_cursor((0, 0))
+        await pilot.press("f9")
+        app.cells()[-1].area.focus()
+        await pilot.press("f10")
+        await pilot.pause()
+        assert len(app.cells()) == 3 and not app.dirty
+
+    drive(nb, script)
+
+
+async def wait_for(pilot, condition, timeout=5.0):
+    for _ in range(int(timeout / 0.05)):
+        if condition():
+            return True
+        await pilot.pause(0.05)
+    return condition()
+
+
+def test_completion_comes_from_the_kernel(nb):
+    from pandas_edit.app import CompletionMenu
+
+    async def script(app, pilot):
+        await pilot.press("ctrl+j")  # run the loading cell
+        assert await wait_for(pilot, lambda: app.cells()[0].count == 1)
+        await pilot.press("ctrl+n", *'orders["')
+        menu = app.query_one(CompletionMenu)
+        assert await wait_for(pilot, lambda: menu.visible and menu.items)
+        assert "country" in [c.label for c in menu.items]
+        assert "live" in menu.result.title
+
+    drive(nb, script)
+
+
+def test_a_kernel_crash_is_shown_and_a_new_kernel_starts(nb):
+    async def script(app, pilot):
+        await pilot.press("ctrl+n", *"import os; os._exit(1)", "ctrl+j")
+        cell = app.cells()[1]
+        assert await wait_for(pilot, lambda: cell.has_class("error"))
+        assert "kernel died" in cell.outcome["error"]
+        gen = app.kernel_gen
+        assert await wait_for(pilot, lambda: app.kernel.alive and app.kernel_gen > gen - 1)
+        await pilot.press("ctrl+n", *"40 + 2", "ctrl+j")
+        assert await wait_for(pilot, lambda: app.cells()[2].outcome is not None)
+        assert app.cells()[2].outcome["display"]["text"] == "42"
+
+    drive(nb, script)
+
+
+def test_f4_interrupts_a_running_cell(nb):
+    async def script(app, pilot):
+        await pilot.press("ctrl+n", *"while True: pass", "ctrl+j")
+        await pilot.pause(0.5)
+        assert app.cell_running
+        await pilot.press("f4")
+        cell = app.cells()[1]
+        assert await wait_for(pilot, lambda: cell.outcome is not None)
+        assert "KeyboardInterrupt" in cell.outcome["error"]
+
+    drive(nb, script)
+
+
+def test_no_kernel_is_left_behind(nb):
+    holder = {}
+
+    async def script(app, pilot):
+        assert await wait_for(pilot, lambda: app.kernel.alive)
+        holder["proc"] = app.kernel.proc
+
+    drive(nb, script)
+    assert holder["proc"].poll() is not None

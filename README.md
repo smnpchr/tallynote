@@ -1,0 +1,148 @@
+# pandas-edit
+
+A terminal notebook for pandas. Completion comes from the data itself, much like
+the census in fhir-walk: it offers the columns that are *present*, ranked by how
+populated they are, and the values *observed* in them, with counts.
+
+```
+uv run pandas-edit samples/demo.py
+```
+
+Notebooks are plain `.py` files with `# %%` cell markers (the percent format),
+so VS Code, PyCharm, Spyder and jupytext open them unchanged.
+
+## Install and environments
+
+The editor and your code run in separate processes. The editor lives in its
+own environment; your code runs in a **kernel** process that uses your
+project's Python:
+
+```
+uv tool install ~/projects/pandas-edit     # or: pipx install ~/projects/pandas-edit
+cd my-project && pandas-edit analysis.py
+```
+
+The kernel's interpreter is chosen in this order:
+
+1. `--python PATH`: an interpreter, or a venv directory;
+2. an active `$VIRTUAL_ENV` (except the editor's own, as `uv run` sets it);
+3. the nearest `.venv/` from the notebook's folder upwards;
+4. the editor's own Python.
+
+The header shows which one is in use, e.g. `proj/.venv · Python 3.12.3 · pandas 2.2.2`.
+The project needs nothing but pandas. The editor injects its own modules for the
+census and completion into the kernel, and Jedi as well if the project has no
+Jedi of its own, without exposing the rest of the editor's environment.
+
+F4 interrupts a running cell. "Restart kernel" is in the command palette (Ctrl+P).
+If the kernel crashes, the cell says so and a new kernel starts; variables from
+earlier cells are then gone. While a cell runs, completion and the panels say
+"kernel busy" instead of waiting.
+
+## What completes where
+
+| cursor at | offers |
+|---|---|
+| `df["`  `df[["a", "`  `df.loc[:, "` | columns: dtype · null % (≈ from a sample on large frames); populated, then sparse, then empty |
+| `df[df.country == "`  `df.status != "` | observed values, most frequent first, with counts |
+| `df.status.isin(["a", "` | values |
+| `df[df.year == ` (no quote) | values as literals: `2020`, `'DE'` |
+| `df.query("ord` / `` df.query("`ord `` | columns, backticked when they are not identifiers |
+| `df.query("status == '` / `"status in ['` | values |
+| `groupby("`, `sort_values(by="`, `dropna(subset=["`, `rename(columns={"`, `agg(x=("`, … | columns of the receiver |
+| `a.merge(b, on="`, `pd.merge(a, b, on="` | only the columns that both frames have |
+| `pd.read_csv("f.csv", usecols=["` | the file's header, read before anything has run |
+| `df.sta` | columns as attributes, then Jedi's completions |
+| `df.assign(t=…).groupby("a")["` | columns of the chain's result |
+
+Where the data comes from, as shown in the list's header line:
+
+- **live**: a name bound by a cell that has already run.
+- **sniffed**: `orders = pd.read_csv("orders.csv")` has not run yet. The file's
+  first 1,000 rows are read, so completion works while the loading cell is still
+  being written. Frames derived from it (`joined = orders.merge(...)`) are inferred
+  from those rows too.
+- **chains**: evaluated only if every call in them is a known side-effect-free
+  pandas method (see `SAFE_METHODS` in `resolve.py`). `to_csv`, `apply`,
+  arbitrary functions and so on are never run by completion. Frames over 200k
+  rows are cut to their head for this.
+
+## Why is it empty? (F3)
+
+F3 explains the current line, or the selection. It cuts the expression into its
+steps, counts the rows after each one, and marks the step that empties it. Masks
+joined with `&` and `and`-clauses in `query()` count as separate steps. Then it
+says what the filtered column held just before that step:
+
+```
+why: joined[(joined.country == "DE") & (joined.status == "Active")]
+  5,000  joined
+  2,557  [joined.country == 'DE']
+      0  [(joined.country == 'DE') & (joined.status == 'Active')]   ◀ empty here
+  status before this step: 'active' 1,505, 'closed' 763, 'pending' 289
+  no 'Active' here; did you mean 'active'?
+```
+
+## Undo
+
+Each cell keeps its own history of typing, up to 50 steps. Deleting or
+inserting, splitting and joining cells, and a replace-all across cells, go into one history for the
+whole notebook. Ctrl+Z undoes such a cell operation if nothing changed since it,
+or if the current cell has no typing left to undo. A deleted cell comes back in
+its place, with its output. Otherwise Ctrl+Z undoes typing in the current cell.
+The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
+
+## Keys
+
+| key | action |
+|---|---|
+| Shift+Enter / Ctrl+R | run cell, go to next (a new one at the end) |
+| Ctrl+Enter / Ctrl+J | run cell, stay |
+| Ctrl+Shift+Enter / Alt+Enter | run cell, insert a new one below |
+| F5 | run all cells (stops at the first error) |
+| F4 | interrupt the running cell |
+| Ctrl+Space | complete (it opens by itself on columns and values) |
+| Tab / Enter, Esc | accept, dismiss |
+| ↑ ↓ at a cell's edge, Alt+↑ ↓ | move between cells |
+| F2 | census of the frame under the cursor (otherwise all frames) |
+| F3 | why is this expression empty |
+| Ctrl+N, F8 | new cell below, delete cell |
+| F9, F10 | split the cell at the cursor, join the cell below into this one |
+| Ctrl+Z, Ctrl+Y | undo, redo: typing per cell; cell operations (delete, insert, replace all) notebook-wide, see below |
+| Ctrl+F, Ctrl+H | find, find + replace, across all cells |
+| in the find bar: Enter / ↓, Shift+Enter / ↑ | next, previous match (wraps around) |
+| in the replace field: Enter, Ctrl+Enter / Ctrl+J | replace this match and go on, replace all |
+| in the find field: → at the end, ← at the start | next / previous mode: text, match case, whole word, regex (`\1` in the replacement) |
+| Ctrl+S, Ctrl+Q | save (asks for a name if untitled), quit (asks first if there are unsaved changes) |
+
+Not every terminal reports Shift+Enter and Ctrl+Enter, so each of them has a
+fallback key.
+
+## Layout
+
+| file | role |
+|---|---|
+| `context.py` | cursor context from *incomplete* code: lexer + backward scanner, no AST |
+| `census.py` | per-frame census; values are computed per column, on first use |
+| `resolve.py` | frame expression → census: live / sniffed / safe evaluation |
+| `complete.py` | context + census → completion items; Jedi for plain code |
+| `why.py` | step decomposition and hints |
+| `history.py` | undo/redo of cell operations, by stable cell id |
+| `search.py`, `searchbar.py` | matching and replacing across cells; the find bar |
+| `client.py` | editor side: picks the interpreter, starts the kernel, sends requests |
+| `protocol.py` | length-prefixed JSON over the kernel's pipes; standard library only |
+| `service.py` | kernel side: the request loop (run, complete, census, why) |
+| `kernel.py`, `display.py` | kernel side: running a cell; turning its value into display strings |
+| `app.py` | Textual UI |
+
+`uv run pytest` runs the tests; `tests/test_app.py` drives the UI headlessly.
+
+## Not yet
+
+- Tested on Linux with Python 3.14 for both editor and kernel. The kernel side
+  is written for Python ≥ 3.11 but has not been run on older versions yet.
+  Interrupting (F4) relies on SIGINT and does not work on Windows.
+
+- No polars yet. The census only needs `isna`, `value_counts` and `min`/`max`,
+  so polars support would be small.
+- Wide output tables are squeezed to fit the width, not scrolled.

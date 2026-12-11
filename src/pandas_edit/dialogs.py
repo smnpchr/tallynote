@@ -1,0 +1,88 @@
+"""Modal dialogs: unsaved changes on quit, and asking for a file name."""
+
+from __future__ import annotations
+
+from rich.text import Text
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical
+from textual.screen import ModalScreen
+from textual.widgets import Button, Input, Static
+
+DIALOG_CSS = """
+{name} {{ align: center middle; background: $background 60%; }}
+{name} > Vertical {{
+    width: 64; height: auto; padding: 1 2;
+    background: $panel; border: thick $accent;
+}}
+{name} .title {{ text-style: bold; margin-bottom: 1; }}
+{name} Input {{ margin-bottom: 1; }}
+{name} Horizontal {{ height: auto; align-horizontal: right; }}
+{name} Button {{ margin-left: 1; min-width: 12; }}
+"""
+
+
+class QuitDialog(ModalScreen[str | None]):
+    """Returns "save", "discard", or None to keep editing."""
+
+    DEFAULT_CSS = DIALOG_CSS.format(name="QuitDialog")
+    BINDINGS = [
+        Binding("s", "choose('save')", "Save and quit", show=False),
+        Binding("q", "choose('discard')", "Quit without saving", show=False),
+        Binding("escape", "choose(None)", "Cancel", show=False),
+    ]
+
+    def __init__(self, name: str) -> None:
+        super().__init__()
+        self.file_name = name
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(Text(f"Unsaved changes in {self.file_name}"), classes="title")
+            yield Static("Save them before quitting?")
+            with Horizontal():
+                yield Button("Cancel  Esc", id="cancel")
+                yield Button("Quit  Q", id="discard", variant="error")
+                yield Button("Save  S", id="save", variant="primary")
+
+    def on_mount(self) -> None:
+        self.query_one("#save", Button).focus()  # Enter saves: the safe default
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.dismiss({"save": "save", "discard": "discard"}.get(event.button.id or ""))
+
+    def action_choose(self, choice: str | None) -> None:
+        self.dismiss(choice)
+
+
+class FileNameDialog(ModalScreen[str | None]):
+    """Asks for the file to save an untitled notebook to. Returns the name, or None."""
+
+    DEFAULT_CSS = DIALOG_CSS.format(name="FileNameDialog")
+    BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
+
+    def __init__(self, suggestion: str = "notebook.py") -> None:
+        super().__init__()
+        self.suggestion = suggestion
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static("Save notebook as", classes="title")
+            yield Input(self.suggestion, placeholder="file.py", id="name")
+            yield Static(Text("⏎ save · Esc cancel", style="dim"))
+
+    def on_mount(self) -> None:
+        name = self.query_one("#name", Input)
+        name.focus()
+        stem = len(self.suggestion) - 3 if self.suggestion.endswith(".py") else len(self.suggestion)
+        name.selection = (0, stem)  # type over the stem, keep ".py"
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        value = event.value.strip()
+        if value:
+            self.dismiss(value if value.endswith(".py") else value + ".py")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)

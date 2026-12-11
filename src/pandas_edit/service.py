@@ -1,0 +1,170 @@
+"""Kernel side: the request loop of the kernel process.
+
+Started by `client.py` in the notebook's Python. It owns the namespace, the
+census and everything that needs the data; the editor only sends requests and
+renders the plain-data answers.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import signal
+import sys
+import traceback
+from typing import Any, BinaryIO
+
+from .kernel import Kernel
+from .protocol import KernelGone, receive, send
+
+
+class Service:
+    def __init__(self) -> None:
+        self.kernel = Kernel()
+        self.executing = False
+        try:
+            import pandas  # noqa: F401
+
+            from .resolve import Resolver
+
+            self.resolver = Resolver(self.kernel.namespace, [], os.getcwd())
+            self.pandas_error = None
+        except ImportError as e:  # no pandas here: run code, but no census
+            self.resolver = None
+            self.pandas_error = str(e)
+
+    # -- requests ------------------------------------------------------------------------
+
+    def hello(self) -> dict[str, Any]:
+        try:
+            import pandas
+
+            pandas_version = pandas.__version__
+        except ImportError:
+            pandas_version = None
+        try:
+            import jedi
+
+            jedi_version = jedi.__version__
+        except ImportError:
+            jedi_version = None
+        return {
+            "python": sys.version.split()[0],
+            "executable": sys.executable,
+            "prefix": sys.prefix,
+            "pandas": pandas_version,
+            "jedi": jedi_version,
+            "pid": os.getpid(),
+        }
+
+    def run(self, code: str, sources: list[str]) -> dict[str, Any]:
+        from .display import to_display
+
+        self.executing = True
+        try:
+            outcome = self.kernel.run(code)
+        finally:
+            self.executing = False
+        if self.resolver is not None:
+            self.resolver.invalidate(sources)
+        display = None
+        if outcome.has_value:
+            try:
+                display = to_display(outcome.value)
+            except Exception as e:  # noqa: BLE001
+                display = {"type": "text", "text": f"<cannot display: {e!r}>"}
+        return {"stdout": outcome.stdout, "error": outcome.error, "display": display, "count": self.kernel.count}
+
+    def complete(self, text: str, cursor: int, line: int, column: int, sources: list[str]) -> dict[str, Any]:
+        if self.resolver is None:
+            return {"items": [], "title": "", "kind": "general", "frag": ""}
+        from .complete import complete
+
+        self.resolver.sources = sources
+        r = complete(text, cursor, self.resolver, line=line, column=column)
+        return {
+            "items": [c.to_dict() for c in r.items],
+            "title": r.title,
+            "kind": r.context.kind,
+            "frag": r.context.frag,
+        }
+
+    def census(self, expr: str | None, sources: list[str]) -> dict[str, Any]:
+        if self.resolver is None:
+            return {"kind": "error", "message": f"pandas is not available in this kernel: {self.pandas_error}"}
+        from .display import short
+
+        self.resolver.sources = sources
+        c = self.resolver.census(expr) if expr else None
+        if c is None and expr and "." in expr:
+            expr = expr.split(".")[0]
+            c = self.resolver.census(expr)
+        if c is None:
+            return {
+                "kind": "frames",
+                "frames": [{"name": n, "rows": f.rows, "cols": len(f.columns), "source": f.source}
+                           for n, f in self.resolver.frames()],
+            }
+        order = {"populated": 0, "sparse": 1, "empty": 2}
+        columns = []
+        for col in sorted(c.columns.values(), key=lambda col: order[col.group]):
+            st = c.stats(col.name)
+            if col.is_text:
+                vals = c.values(col.name)
+                top = ", ".join(f"{short(v)} {n:,}" for v, n in vals[:4])
+                if col.distinct and col.distinct > 4:
+                    top += f"  ({col.distinct:,} distinct)"
+            elif st is not None and st.min is not None:
+                top = f"{short(st.min)} … {short(st.max)}"
+            else:
+                top = ""
+            null = f"{100 * st.nulls / c.rows:.0f}%" if st and st.nulls else ""
+            columns.append({"name": str(col.name), "dtype": col.dtype, "null": null, "top": top, "group": col.group})
+        return {"kind": "census", "name": expr, "rows": c.rows, "source": c.source, "columns": columns}
+
+    def why(self, expr: str, sources: list[str]) -> dict[str, Any]:
+        if self.resolver is None:
+            return {"error": f"pandas is not available in this kernel: {self.pandas_error}"}
+        from .why import why
+
+        self.resolver.sources = sources
+        try:
+            return dataclasses.asdict(why(expr, self.resolver))
+        except SyntaxError as e:
+            return {"error": f"cannot parse this line: {e.msg}"}
+
+    # -- loop ----------------------------------------------------------------------------
+
+    def on_sigint(self, signum: int, frame: Any) -> None:
+        """Interrupt a running cell; ignore the signal when idle."""
+        if self.executing:
+            raise KeyboardInterrupt
+
+
+def main(proto_in: BinaryIO, proto_out: BinaryIO) -> None:
+    service = Service()
+    signal.signal(signal.SIGINT, service.on_sigint)
+    handlers = {
+        "hello": service.hello,
+        "run": service.run,
+        "complete": service.complete,
+        "census": service.census,
+        "why": service.why,
+    }
+    while True:
+        try:
+            msg = receive(proto_in)
+        except KernelGone:
+            return  # the editor went away
+        op = msg.get("op")
+        if op == "shutdown":
+            send(proto_out, {"ok": True, "result": None})
+            return
+        try:
+            result = handlers[op](**msg.get("args", {}))
+            reply = {"ok": True, "result": result}
+        except KeyboardInterrupt:  # an interrupt that arrived just outside the cell
+            reply = {"ok": False, "error": "KeyboardInterrupt"}
+        except Exception as e:  # noqa: BLE001 — reported to the editor, the kernel stays up
+            reply = {"ok": False, "error": "".join(traceback.format_exception_only(type(e), e)).strip()}
+        send(proto_out, reply)
