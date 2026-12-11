@@ -65,6 +65,7 @@ class Service:
             outcome = self.kernel.run(code)
         finally:
             self.executing = False
+        self._inspected = (None, None)
         if self.resolver is not None:
             self.resolver.invalidate(sources)
         display = None
@@ -122,6 +123,33 @@ class Service:
             columns.append({"name": str(col.name), "dtype": col.dtype, "null": null, "top": top, "group": col.group})
         return {"kind": "census", "name": expr, "rows": c.rows, "source": c.source, "columns": columns}
 
+    def inspect(self, exprs: list[str], sources: list[str]) -> dict[str, Any] | None:
+        """What the first of `exprs` that can be evaluated safely is: a type hint while typing."""
+        if self.resolver is None:
+            return None
+        from .display import describe
+
+        self.resolver.sources = sources
+        key = (tuple(exprs), tuple(sources))
+        if self._inspected[0] != key:
+            self._inspected = (key, self._inspect(exprs, describe))
+        return self._inspected[1]
+
+    _inspected: tuple[Any, dict[str, Any] | None] = (None, None)
+
+    def _inspect(self, exprs: list[str], describe: Any) -> dict[str, Any] | None:
+        ns = self.kernel.namespace
+        for expr in exprs:
+            try:
+                if expr in ns:  # a plain name: as it is, never cut to its head
+                    value, source = ns[expr], "live"
+                else:
+                    value, source = self.resolver.evaluate(expr), self.resolver._label
+            except Exception:  # noqa: BLE001 — unsafe, not defined yet, or a typo: no hint
+                continue
+            return {"expr": expr, "source": source, **describe(value)}
+        return None
+
     def why(self, expr: str, sources: list[str]) -> dict[str, Any]:
         if self.resolver is None:
             return {"error": f"pandas is not available in this kernel: {self.pandas_error}"}
@@ -150,6 +178,7 @@ def main(proto_in: BinaryIO, proto_out: BinaryIO) -> None:
         "complete": service.complete,
         "census": service.census,
         "why": service.why,
+        "inspect": service.inspect,
     }
     while True:
         try:

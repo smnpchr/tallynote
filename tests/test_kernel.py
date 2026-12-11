@@ -40,7 +40,28 @@ def test_run_returns_output_and_a_display_table(kernel):
 def test_state_persists_and_errors_keep_the_kernel(kernel):
     run(kernel, "x = 41")
     assert "ZeroDivisionError" in run(kernel, "1/0")["error"]
-    assert run(kernel, "x + 1")["display"] == {"type": "text", "text": "42"}
+    d = run(kernel, "x + 1")["display"]
+    assert d["type"] == "text" and d["text"] == "42" and d["about"]["name"] == "int"
+
+
+def test_values_say_what_they_are_and_where_they_are_documented(kernel):
+    run(kernel, 'import pandas as pd\norders = pd.read_csv("orders.csv")')
+    g = run(kernel, 'orders.groupby("country")')["display"]
+    assert g["type"] == "frame" and g["columns"] == ["rows"]  # a GroupBy shows its group sizes
+    assert g["about"]["name"] == "DataFrameGroupBy" and "by country" in g["about"]["detail"]
+    assert g["about"]["doc"] == "pandas.api.typing.DataFrameGroupBy"
+    s = run(kernel, 'orders.groupby("country")["amount"].sum()')["display"]["about"]
+    assert s["name"] == "Series" and "index: country" in s["detail"]
+
+
+def test_inspect_names_the_type_at_the_cursor_without_running_anything(kernel):
+    run(kernel, 'import pandas as pd\norders = pd.read_csv("orders.csv")')
+    r = kernel.request("inspect", exprs=['orders.groupby("status")'], sources=[])
+    assert r["name"] == "DataFrameGroupBy" and r["expr"] == 'orders.groupby("status")'
+    r = kernel.request("inspect", exprs=["orders.status.str.low", "orders.status.str"], sources=[])
+    assert r["name"] == "Series.str"  # the half-typed attribute fails; its receiver answers
+    assert kernel.request("inspect", exprs=['orders.to_csv("x.csv")'], sources=[]) is None  # never run
+    assert not os.path.exists(os.path.join(SAMPLES, "x.csv"))
 
 
 def test_completion_census_and_why_use_the_kernels_data(kernel):

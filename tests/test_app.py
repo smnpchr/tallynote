@@ -266,3 +266,55 @@ def test_no_kernel_is_left_behind(nb):
 
     drive(nb, script)
     assert holder["proc"].poll() is not None
+
+
+def test_indentation_follows_blocks_and_brackets(tmp_path):
+    async def script(app, pilot):
+        area = app.cells()[0].area
+        await pilot.press(*"if x:", "enter", *"y = f(", "enter")
+        assert area.text == "if x:\n    y = f(\n        "
+        await pilot.press(*"1)", "enter", *"else:")  # `:` moves the else under its if
+        assert area.text == "if x:\n    y = f(\n        1)\nelse:"
+        await pilot.press("enter", *"return", "enter")
+        assert area.text.endswith("else:\n    return\n")
+        await pilot.press(*"      ", "backspace")  # back to the previous indent level
+        assert area.document[area.cursor_location[0]] == "    "
+
+    drive(str(tmp_path / "nb.py"), script)
+
+
+def test_tab_and_shift_tab_shift_the_selected_lines(tmp_path):
+    from textual.widgets.text_area import Selection
+
+    async def script(app, pilot):
+        area = app.cells()[0].area
+        area.text = "a = 1\nb = 2"
+        area.selection = Selection((0, 0), (1, 5))
+        await pilot.press("tab")
+        assert area.text == "    a = 1\n    b = 2"
+        await pilot.press("shift+tab", "shift+tab")
+        assert area.text == "a = 1\nb = 2"
+
+    drive(str(tmp_path / "nb.py"), script)
+
+
+def test_line_numbers_toggle_for_every_cell(nb):
+    async def script(app, pilot):
+        assert all(c.area.show_line_numbers for c in app.cells())
+        app.action_toggle_line_numbers()
+        assert not any(c.area.show_line_numbers for c in app.cells())
+        app.action_toggle_line_numbers()
+
+    drive(nb, script)
+
+
+def test_the_type_at_the_cursor_is_shown_on_the_cells_border(nb):
+    async def script(app, pilot):
+        await pilot.press("ctrl+j")  # run the loading cell
+        assert await wait_for(pilot, lambda: app.cells()[0].count == 1)
+        await pilot.press("ctrl+n", *'orders.groupby("country").')
+        area = app.cells()[1].area
+        assert await wait_for(pilot, lambda: "DataFrameGroupBy" in str(area.border_subtitle))
+        assert "pandas.api.typing.DataFrameGroupBy" in str(area.border_subtitle)
+
+    drive(nb, script)

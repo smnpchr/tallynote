@@ -20,10 +20,12 @@ from textual.containers import Vertical, VerticalScroll
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Footer, Header, Static, TextArea
+from textual.widgets.text_area import Selection
 
 from . import cells as cellfile
+from . import indent
 from .client import KernelClient, KernelError, find_python
-from .context import expr_before
+from .context import expr_before, lex
 from .dialogs import FileNameDialog, QuitDialog
 from .history import (CellState, DeleteCell, History, InsertCell, JoinCells, Operation, SplitCell,
                       join_texts, split_text)
@@ -31,6 +33,7 @@ from .protocol import Completion, KernelGone
 from .searchbar import SearchBar
 
 MENU_ROWS = 12
+PLAIN_TYPES = {"int", "float", "str", "bool", "NoneType", "list", "dict", "tuple", "set", "bytes", "complex"}
 AUTO_KINDS = ("column", "value")
 
 
@@ -154,6 +157,8 @@ class CodeArea(TextArea):
             self.area = area
             self.direction = direction
 
+    line_numbers = True  # for every cell; toggled from the command palette
+
     def __init__(self, text: str) -> None:
         super().__init__(
             text,
@@ -161,7 +166,7 @@ class CodeArea(TextArea):
             theme="monokai",
             soft_wrap=False,
             tab_behavior="indent",
-            show_line_numbers=False,
+            show_line_numbers=CodeArea.line_numbers,
         )
 
     @property
@@ -214,11 +219,60 @@ class CodeArea(TextArea):
             event.prevent_default()
             self.app.action_close_panel()
             return
+        if not self.read_only and self._indentation_key(event.key):
+            event.stop()
+            event.prevent_default()
+            return
         await super()._on_key(event)
+        if event.character == ":":
+            self._dedent_branch()
         if event.is_printable:
             self.call_after_refresh(self.app.update_completion, self, False)  # type: ignore[attr-defined]
 
+    # -- indentation -------------------------------------------------------------------
+
+    def _indentation_key(self, key: str) -> bool:
+        """Enter keeps (or adds, or drops) indentation; Tab and Shift+Tab shift selected lines."""
+        start, end = self.selection
+        if key == "enter":
+            first, last = sorted((start, end))
+            before = self.get_text_range((0, 0), first)
+            line = self.document[last[0]]
+            after = len(line[last[1]:]) - len(line[last[1]:].lstrip(" "))  # spaces the new line would start with
+            self._replace_via_keyboard("\n" + " " * indent.newline_indent(before), first, (last[0], last[1] + after))
+            return True
+        if key == "shift+tab" or (key == "tab" and start[0] != end[0]):
+            first, last = sorted((start[0], end[0]))
+            if key == "tab" and max(start, end)[1] == 0 and last > first:
+                last -= 1  # a selection that ends at a line's start does not include that line
+            old = [self.document[i] for i in range(first, last + 1)]
+            new = indent.indent_lines("\n".join(old), 0, last - first, dedent=key == "shift+tab").split("\n")
+            self.replace("\n".join(new), (first, 0), (last, len(old[-1])))
+            shift = lambda loc: (loc[0], max(0, loc[1] + len(new[loc[0] - first]) - len(old[loc[0] - first])))  # noqa: E731
+            if first <= start[0] <= last and first <= end[0] <= last:
+                self.selection = Selection(shift(start), shift(end))
+            return True
+        return False
+
+    def _dedent_branch(self) -> None:
+        """Typing the `:` of `else:`, `elif …:`, `except …:` or `finally:` moves it under its `if`/`try`."""
+        row, col = self.cursor_location
+        lines = self.text.split("\n")
+        to = indent.branch_indent(lines, row)
+        if to is None or col != len(lines[row].rstrip()):
+            return
+        cur = indent.leading(lines[row])
+        self.replace(" " * to, (row, 0), (row, cur))
+        self.cursor_location = (row, col - (cur - to))
+
     def action_delete_left(self) -> None:
+        start, end = self.selection
+        row, col = start
+        if start == end and col > 0:
+            width = indent.backspace_width(self.document[row][:col])
+            if width > 1:
+                self.delete((row, col - width), start)
+                return
         super().action_delete_left()
         if self.menu.visible:
             self.call_after_refresh(self.app.update_completion, self, False)  # type: ignore[attr-defined]
@@ -236,6 +290,9 @@ class CodeArea(TextArea):
     def accept(self, c: Completion) -> None:
         start = self.location_of(c.start)
         self.replace(c.insert, start, self.cursor_location)
+
+    def on_blur(self) -> None:
+        self.border_subtitle = ""  # the type hint belongs to the cell being edited
 
 
 class Cell(Vertical):
@@ -297,20 +354,42 @@ class Cell(Vertical):
         self.update_header()
 
 
+def format_hint(about: dict | None, style: str = "") -> Text | str:
+    """`DataFrameGroupBy · by country · 12 groups — pandas.api.typing.DataFrameGroupBy`."""
+    if not about:
+        return ""
+    t = Text(style=style)
+    t.append(about["name"], style="bold")
+    if about.get("detail"):
+        t.append(f" · {about['detail']}")
+    if about.get("source", "live") != "live":
+        t.append(f" · {about['source']}", style="italic")
+    doc = about.get("doc", "")
+    if doc.removeprefix("pandas.") not in (about["name"], about.get("detail")):
+        t.append(f" — {doc}", style="dim")  # where to look it up
+    return t
+
+
 def render_display(d: dict) -> Any:
-    """A cell's value, as the kernel formatted it."""
+    """A cell's value, as the kernel formatted it, with what kind of value it is."""
+    about = d.get("about")
     if d.get("type") != "frame":
-        return Text(d.get("text", ""))
+        text = Text(d.get("text", ""))
+        if about and about["name"] not in PLAIN_TYPES:
+            return Group(text, format_hint(about, "dim"))
+        return text
     rows, cols = d["shape"]
-    t = Table(show_edge=False, header_style="bold", caption=f"{rows:,} rows × {cols} columns",
-              caption_justify="left", caption_style="dim")
+    caption = format_hint(about, "dim") if about else Text(f"{rows:,} rows × {cols} columns", style="dim")
+    if about and about["name"].endswith("GroupBy"):
+        caption.append(" (showing group sizes)", style="dim italic")
+    t = Table(show_edge=False, header_style="bold")
     for n in d["index_names"]:
         t.add_column(Text(n), style="dim")
     for name, numeric in zip(d["columns"], d["numeric"]):
         t.add_column(Text(name), justify="right" if numeric else "left")
     for row in d["rows"]:
         t.add_row(*[Text(x) for x in row])
-    return t
+    return Group(t, caption)
 
 
 # --- census and why panel ------------------------------------------------------------
@@ -466,6 +545,58 @@ class PandasEdit(App):
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         self.update_title()
 
+    # -- the type hint: what the expression at the cursor is, on the cell's bottom border --
+
+    HINT_DELAY = 0.3
+    _hint_timer: Any = None
+
+    def on_text_area_selection_changed(self, event: TextArea.SelectionChanged) -> None:
+        if isinstance(event.text_area, CodeArea):
+            self.schedule_hint(event.text_area)
+
+    def schedule_hint(self, area: CodeArea) -> None:
+        """Ask for the hint once the cursor rests: moving through the code sends no requests."""
+        if self._hint_timer is not None:
+            self._hint_timer.stop()
+        self._hint_timer = self.set_timer(self.HINT_DELAY, lambda: self._update_hint(area))
+
+    def hint_exprs(self, area: CodeArea) -> list[str]:
+        """The expression at the cursor, then its receiver: `df.groupby("a").su|` → …, `df.groupby("a")`."""
+        row, col = area.cursor_location
+        line = area.document[row]
+        text = area.text
+        if lex(text[:area.offset_of((row, col))]).string is not None:
+            return []  # inside a string: a column name or value, not code
+        m = re.match(r"[A-Za-z0-9_]*", line[col:])
+        end = area.offset_of((row, col + (m.end() if m else 0)))
+        exprs = [e] if (e := expr_before(text, end)) else []
+        j = end
+        while j > 0 and (text[j - 1].isalnum() or text[j - 1] == "_"):
+            j -= 1
+        if j > 0 and text[j - 1] == "." and (r := expr_before(text, j - 1)) and r not in exprs:
+            exprs.append(r)
+        return [e for e in exprs if not e.isdigit()]
+
+    def _update_hint(self, area: CodeArea) -> None:
+        if self.focused is not area:
+            return
+        exprs = self.hint_exprs(area)
+        if not exprs:
+            area.border_subtitle = ""
+            return
+        if not self.kernel.alive or self.cell_running or self.kernel.busy():
+            return  # keep what is shown; asked again when the cursor moves
+
+        async def ask() -> None:
+            try:
+                r = await asyncio.to_thread(self.kernel.request, "inspect", exprs=exprs, sources=self.sources())
+            except (KernelError, KernelGone):
+                r = None
+            if self.focused is area and self.hint_exprs(area) == exprs:
+                area.border_subtitle = format_hint(r)
+
+        self.run_worker(ask(), group="hint", exclusive=True)
+
     def on_code_area_navigate(self, msg: CodeArea.Navigate) -> None:
         cells = self.cells()
         i = cells.index(msg.area.cell)
@@ -566,6 +697,8 @@ class PandasEdit(App):
             if stray:
                 out["stdout"] = (out.get("stdout") or "") + stray
             cell.show(out, out["count"])
+            if isinstance(self.focused, CodeArea):
+                self.schedule_hint(self.focused)  # what was sniffed may be live now
             return out["error"] is None
 
     # -- the kernel ----------------------------------------------------------------------
@@ -762,6 +895,9 @@ class PandasEdit(App):
             op = self.history.undo_stack[-1]
             yield SystemCommand(f"Undo {op.label}", "Undo the last cell operation",
                                 lambda: self._after_history("undone", *self.history.undo(self)))
+        state = "off" if CodeArea.line_numbers else "on"
+        yield SystemCommand(f"Line numbers {state}", "Show or hide the line numbers of every cell",
+                            self.action_toggle_line_numbers)
         if self.current() is not None:
             yield SystemCommand("Split cell at cursor", "F9", self.action_split_cell)
             yield SystemCommand("Join with the cell below", "F10", self.action_join_cell)
@@ -769,6 +905,11 @@ class PandasEdit(App):
             op = self.history.redo_stack[-1]
             yield SystemCommand(f"Redo {op.label}", "Redo the last undone cell operation",
                                 lambda: self._after_history("redone", *self.history.redo(self)))
+
+    def action_toggle_line_numbers(self) -> None:
+        CodeArea.line_numbers = not CodeArea.line_numbers
+        for c in self.cells():
+            c.area.show_line_numbers = CodeArea.line_numbers
 
     # the Notebook protocol of history.py
 

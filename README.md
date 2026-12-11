@@ -69,6 +69,22 @@ Where the data comes from, as shown in the list's header line:
   arbitrary functions and so on are never run by completion. Frames over 200k
   rows are cut to their head for this.
 
+## What is this? Types at a glance
+
+The bottom border of the cell being edited names the expression at the cursor
+and where pandas documents it, without running anything unsafe (the same rules
+as for chains above):
+
+```
+joined.groupby("country").█
+                     DataFrameGroupBy · by country · 5 groups — pandas.api.typing.DataFrameGroupBy
+```
+
+After a dot, it is the receiver's type: what the methods on offer belong to.
+On a method name it is the method's page (`pandas.Series.str.lower`). Each
+output carries the same line, e.g. `Series · 'amount' · float64 · 5 rows · index: country`.
+A GroupBy shows its group sizes instead of `<… object at 0x…>`.
+
 ## Why is it empty? (F3)
 
 F3 explains the current line, or the selection. It cuts the expression into its
@@ -104,6 +120,9 @@ The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
 | F5 | run all cells (stops at the first error) |
 | F4 | interrupt the running cell |
 | Ctrl+Space | complete (it opens by itself on columns and values) |
+| Enter | new line, indented: one level more after `:` or an open bracket, aligned inside brackets, one less after `return`, `pass`, … |
+| Tab, Shift+Tab | indent; with several lines selected, indent / dedent them |
+| Backspace in leading spaces | back to the previous indent level |
 | Tab / Enter, Esc | accept, dismiss |
 | ↑ ↓ at a cell's edge, Alt+↑ ↓ | move between cells |
 | F2 | census of the frame under the cursor (otherwise all frames) |
@@ -117,6 +136,10 @@ The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
 | in the find field: → at the end, ← at the start | next / previous mode: text, match case, whole word, regex (`\1` in the replacement) |
 | Ctrl+S, Ctrl+Q | save (asks for a name if untitled), quit (asks first if there are unsaved changes) |
 
+Typing the `:` of `else:`, `elif …:`, `except …:` or `finally:` moves the line under
+its `if` or `try`. Line numbers count per cell, as tracebacks do (`<cell 3>`, line 2);
+"Line numbers on/off" is in the command palette (Ctrl+P).
+
 Not every terminal reports Shift+Enter and Ctrl+Enter, so each of them has a
 fallback key.
 
@@ -129,12 +152,13 @@ fallback key.
 | `resolve.py` | frame expression → census: live / sniffed / safe evaluation |
 | `complete.py` | context + census → completion items; Jedi for plain code |
 | `why.py` | step decomposition and hints |
+| `indent.py` | indentation for Enter, Backspace, Tab and `else:`, from incomplete code |
 | `history.py` | undo/redo of cell operations, by stable cell id |
 | `search.py`, `searchbar.py` | matching and replacing across cells; the find bar |
 | `client.py` | editor side: picks the interpreter, starts the kernel, sends requests |
 | `protocol.py` | length-prefixed JSON over the kernel's pipes; standard library only |
 | `service.py` | kernel side: the request loop (run, complete, census, why) |
-| `kernel.py`, `display.py` | kernel side: running a cell; turning its value into display strings |
+| `kernel.py`, `display.py` | kernel side: running a cell; turning its value into display strings, naming its type and doc page |
 | `app.py` | Textual UI |
 
 `uv run pytest` runs the tests (from a clone, with uv); `tests/test_app.py` drives the UI headlessly.

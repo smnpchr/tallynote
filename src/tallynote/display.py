@@ -7,6 +7,8 @@ the kernel's pandas version nor the data.
 from __future__ import annotations
 
 import math
+import sys
+import types
 from typing import Any
 
 ROWS = 15
@@ -18,15 +20,134 @@ def to_display(value: Any) -> dict[str, Any]:
         import pandas as pd
     except ImportError:
         pd = None
+    about = describe(value)
     if pd is not None:
-        if isinstance(value, pd.Series):
-            value = value.to_frame()
-        if isinstance(value, pd.DataFrame):
-            return _frame(value, pd)
+        shown = value
+        if _is_groupby(value, pd):
+            shown = _group_sizes(value, pd)
+        if isinstance(shown, pd.Series):
+            shown = shown.to_frame()
+        if isinstance(shown, pd.DataFrame):
+            return {**_frame(shown, pd), "about": about}
     text = repr(value)
     if len(text) > TEXT_LIMIT:
         text = text[:TEXT_LIMIT] + f"\n… ({len(text) - TEXT_LIMIT:,} more characters)"
-    return {"type": "text", "text": text}
+    return {"type": "text", "text": text, "about": about}
+
+
+# -- what kind of thing is this, and where is it documented ----------------------------
+
+PLAIN = {"int", "float", "str", "bool", "NoneType", "list", "dict", "tuple", "set", "bytes", "complex"}
+
+_ACCESSORS = {
+    "StringMethods": "Series.str",
+    "CombinedDatetimelikeProperties": "Series.dt",
+    "DatetimeProperties": "Series.dt",
+    "TimedeltaProperties": "Series.dt",
+    "PeriodProperties": "Series.dt",
+    "CategoricalAccessor": "Series.cat",
+    "SparseAccessor": "Series.sparse",
+    "PlotAccessor": "DataFrame.plot",
+}
+_INDEXERS = {"_LocIndexer": "loc", "_iLocIndexer": "iloc", "_AtIndexer": "at", "_iAtIndexer": "iat"}
+
+
+def describe(value: Any) -> dict[str, str]:
+    """{name, detail, doc}: e.g. DataFrameGroupBy · by country · 12 groups · pandas.api.typing.DataFrameGroupBy.
+
+    `doc` is the name to look up in the library's API reference.
+    """
+    try:
+        import pandas as pd
+    except ImportError:
+        pd = None
+    cls = type(value)
+    name, detail = cls.__name__, ""
+    try:
+        if pd is not None:
+            name, detail = _pandas_detail(value, pd, name)
+        if not detail and type(value).__name__ == "ndarray":
+            detail = f"{' × '.join(f'{n:,}' for n in value.shape)} · {value.dtype}"
+    except Exception:  # noqa: BLE001 — a hint must never fail the request
+        detail = ""
+    owner = getattr(value, "__self__", None)
+    if owner is not None and callable(value) and not isinstance(owner, (types.ModuleType, type)):
+        doc = f"{doc_name(type(owner), owner)}.{getattr(value, '__name__', '')}"
+        return {"name": "method", "detail": doc.removeprefix("pandas."), "doc": doc}
+    return {"name": name, "detail": detail, "doc": doc_name(cls, value)}
+
+
+def _pandas_detail(value: Any, pd: Any, name: str) -> tuple[str, str]:
+    if isinstance(value, pd.DataFrame):
+        return name, f"{len(value):,} rows × {value.shape[1]:,} columns" + _index_note(value.index)
+    if isinstance(value, pd.Series):
+        parts = [repr(value.name)] if value.name is not None else []
+        parts += [str(value.dtype), f"{len(value):,} rows"]
+        return name, " · ".join(parts) + _index_note(value.index)
+    if isinstance(value, pd.Index):
+        if isinstance(value, pd.MultiIndex):
+            return name, f"{len(value):,} · levels {', '.join(str(n) for n in value.names)}"
+        return name, f"{len(value):,} · {value.dtype}"
+    if _is_groupby(value, pd):
+        keys = value.keys
+        if keys is None:
+            by = f"level={value.level}"
+        else:
+            by = ", ".join(str(k) for k in keys) if isinstance(keys, list) else str(keys)
+        what = f"{value.obj.name!r} " if isinstance(value.obj, pd.Series) and value.obj.name is not None else ""
+        return name, f"{what}by {by} · {value.ngroups:,} groups"
+    if name in _ACCESSORS and type(value).__module__.startswith("pandas"):
+        return _ACCESSORS[name], ""
+    if name in _INDEXERS and type(value).__module__.startswith("pandas"):
+        return doc_name(type(value), value).removeprefix("pandas."), ""
+    return name, ""
+
+
+def _index_note(index: Any) -> str:
+    names = [str(n) for n in index.names if n is not None]
+    return f" · index: {', '.join(names)}" if names else ""
+
+
+def _is_groupby(value: Any, pd: Any) -> bool:
+    try:
+        from pandas.core.groupby import GroupBy
+    except ImportError:
+        return False
+    return isinstance(value, GroupBy)
+
+
+def _group_sizes(g: Any, pd: Any) -> Any:
+    """What to show for a GroupBy: its groups and their sizes."""
+    try:
+        sizes = g.size()
+        return sizes.rename("rows") if isinstance(sizes, pd.Series) else sizes
+    except Exception:  # noqa: BLE001
+        return g
+
+
+def doc_name(cls: type, value: Any = None) -> str:
+    """Where `cls` is documented: pandas.DataFrame, pandas.api.typing.DataFrameGroupBy, numpy.int64, …"""
+    name, mod = cls.__name__, cls.__module__ or ""
+    if mod == "builtins":
+        return name
+    top = mod.split(".")[0]
+    if top == "pandas":
+        if name in _ACCESSORS:
+            return f"pandas.{_ACCESSORS[name]}"
+        if name in _INDEXERS:
+            owner = type(getattr(value, "obj", None)).__name__
+            return f"pandas.{owner if owner in ('DataFrame', 'Series') else 'DataFrame'}.{_INDEXERS[name]}"
+        import pandas as pd
+
+        typing = getattr(pd.api, "typing", None)
+        if typing is not None and hasattr(typing, name):
+            return f"pandas.api.typing.{name}"
+        if hasattr(pd, name):
+            return f"pandas.{name}"
+    root = sys.modules.get(top)
+    if root is not None and getattr(root, name, None) is cls:
+        return f"{top}.{name}"
+    return f"{mod}.{cls.__qualname__}"
 
 
 def _frame(df: Any, pd: Any) -> dict[str, Any]:
