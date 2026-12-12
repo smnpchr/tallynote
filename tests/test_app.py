@@ -323,6 +323,35 @@ def test_brackets_and_quotes_close_themselves(tmp_path):
     drive(str(tmp_path / "nb.py"), script)
 
 
+def test_ctrl_k_cuts_lines_and_a_row_of_them_adds_up(tmp_path):
+    async def script(app, pilot):
+        area = app.cells()[0].area
+        area.text = "a = 1\nb = 2\nc = 3\nd = 4"
+        area.move_cursor((1, 3))
+        await pilot.press("ctrl+k", "ctrl+k")
+        assert area.text == "a = 1\nd = 4" and app.clipboard == "b = 2\nc = 3\n"
+        await pilot.press("down", "end", "ctrl+k")  # another key in between: a new cut
+        assert app.clipboard == "d = 4\n"
+        await pilot.press("up", "home", "ctrl+v")
+        assert area.text.startswith("d = 4\na = 1")
+
+    drive(str(tmp_path / "nb.py"), script)
+
+
+def test_the_header_shows_the_runs_time_and_the_results_size(nb):
+    async def script(app, pilot):
+        await pilot.press("ctrl+j")
+        cell = app.cells()[0]
+        assert await wait_for(pilot, lambda: cell.count == 1, timeout=20)  # the kernel starts first
+        await pilot.press("ctrl+n", *"orders", "ctrl+j")
+        cell = app.cells()[1]
+        assert await wait_for(pilot, lambda: cell.count is not None, timeout=20)
+        header = str(cell.header.content)
+        assert header.startswith("[2]") and (" ms" in header or " s" in header) and "KB" in header
+
+    drive(nb, script)
+
+
 def test_ctrl_hash_toggles_comments(tmp_path):
     from textual.widgets.text_area import Selection
 

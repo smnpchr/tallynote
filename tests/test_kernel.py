@@ -37,6 +37,15 @@ def test_run_returns_output_and_a_display_table(kernel):
     assert r["display"]["columns"][0] == "order_id"
 
 
+def test_run_reports_its_time_and_the_results_memory(kernel):
+    r = run(kernel, "import time, numpy as np, pandas as pd\ntime.sleep(0.05)\npd.DataFrame({'a': np.arange(1000)})")
+    assert r["seconds"] >= 0.05
+    assert r["memory"]["bytes"] >= 8000 and not r["memory"]["approx"]  # 1,000 int64 and the index
+    assert run(kernel, "np.zeros(10)")["memory"] == {"bytes": 80, "approx": False}
+    assert run(kernel, "41 + 1")["memory"] is None  # only pandas and numpy results are measured
+    assert run(kernel, "x = 1")["memory"] is None
+
+
 def test_state_persists_and_errors_keep_the_kernel(kernel):
     run(kernel, "x = 41")
     assert "ZeroDivisionError" in run(kernel, "1/0")["error"]

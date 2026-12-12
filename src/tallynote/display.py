@@ -28,6 +28,41 @@ def to_display(value: Any, shown: Any = ...) -> dict[str, Any]:
     return {"type": "text", "text": text, "about": about}
 
 
+DEEP_MEMORY_ROWS = 1_000_000  # beyond this, strings are not measured one by one
+
+
+def memory_of(value: Any) -> dict[str, Any] | None:
+    """Bytes a pandas or numpy result takes, or None for other values.
+
+    Strings in object columns are measured one by one (pandas' deep=True), up to
+    DEEP_MEMORY_ROWS rows; past that only their pointers count and the figure is a
+    lower bound (`approx`).
+    """
+    try:
+        import pandas as pd
+
+        if isinstance(value, (pd.DataFrame, pd.Series, pd.Index)):
+            deep = len(value) <= DEEP_MEMORY_ROWS
+            usage = value.memory_usage(deep=deep)
+            total = int(usage.sum()) if hasattr(usage, "sum") else int(usage)
+            return {"bytes": total, "approx": not deep and _has_objects(value, pd)}
+    except ImportError:
+        pass
+    except Exception:  # noqa: BLE001 — a size is a nicety, never an error
+        return None
+    if type(value).__module__ == "numpy" and type(value).__name__ == "ndarray":
+        try:
+            return {"bytes": int(value.nbytes), "approx": value.dtype == object}
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def _has_objects(value: Any, pd: Any) -> bool:
+    dtypes = value.dtypes if isinstance(value, pd.DataFrame) else [value.dtype]
+    return any(d == object for d in dtypes)
+
+
 # -- what kind of thing is this, and where is it documented ----------------------------
 
 PLAIN = {"int", "float", "str", "bool", "NoneType", "list", "dict", "tuple", "set", "bytes", "complex"}

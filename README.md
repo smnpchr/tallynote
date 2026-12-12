@@ -106,6 +106,10 @@ On a method name it is the method's page (`pandas.Series.str.lower`). Each
 output carries the same line, e.g. `Series · 'amount' · float64 · 5 rows · index: country`.
 A GroupBy shows its group sizes instead of `<… object at 0x…>`.
 
+Each cell's header line shows how long its last run took and how much memory the
+result takes, for pandas and numpy results: `[4] 1.3 s · 12.4 MB`. Strings count in
+full up to a million rows; past that the size is a lower bound (`≥ 820.1 MB`).
+
 F1 opens the docstring in the side panel. The cursor can be on a name (`orders.merge`),
 on a property (`df.loc` shows `DataFrame.loc`, not the indexer class), after a dot,
 or anywhere inside a call (`orders.merge(customers, ho` shows `merge`). It is looked
@@ -152,6 +156,7 @@ The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
 | Tab, Shift+Tab | indent; with several lines selected, indent / dedent them |
 | Backspace in leading spaces | back to the previous indent level |
 | Ctrl+# | comment out the line or the selected lines; again to uncomment |
+| Ctrl+K | cut the line, or the selected lines, as in nano: several in a row add up; Ctrl+V pastes them |
 | `(` `[` `{` `"` `'` | bring their closer along, unless something sticks to the cursor's right; typing the closer steps over it; Backspace in an empty pair deletes both; Enter between brackets puts the closer on its own line; over a selection, they wrap it |
 | Tab / Enter, Esc | accept, dismiss |
 | ↑ ↓ at a cell's edge, Alt+↑ ↓ | move between cells |

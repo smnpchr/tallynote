@@ -363,6 +363,17 @@ def test_toggle_comment_aligns_at_the_shallowest_indent_and_reverses():
     assert [line for line, _ in toggle_comment(["", "  "])] == ["", "  "]  # nothing to comment
 
 
+def test_run_facts_in_the_cell_header():
+    from tallynote.app import format_bytes, format_seconds, run_facts
+
+    assert [format_seconds(s) for s in (0.0421, 2.36, 125, 7300)] == ["42 ms", "2.4 s", "2 min 5 s", "2 h 1 min"]
+    assert [format_bytes(n) for n in (512, 2048, 5 * 1024**2 + 1, 3 * 1024**4)] == ["512 B", "2.0 KB", "5.0 MB",
+                                                                                   "3072.0 GB"]
+    assert run_facts({"seconds": 0.5, "memory": {"bytes": 2048, "approx": True}}) == "500 ms · ≥ 2.0 KB"
+    assert run_facts({"seconds": 0.5, "memory": None}) == "500 ms"
+    assert run_facts({}) == ""  # the kernel died or the editor stepped in: nothing measured
+
+
 def test_visible_columns_fit_the_width_beside_the_index():
     from tallynote.app import column_widths, visible_columns
 

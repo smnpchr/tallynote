@@ -11,6 +11,7 @@ import dataclasses
 import os
 import signal
 import sys
+import time
 import traceback
 from typing import Any, BinaryIO
 
@@ -59,19 +60,23 @@ class Service:
         }
 
     def run(self, code: str, sources: list[str], key: Any = None) -> dict[str, Any]:
-        from .display import shown_frame, to_display
+        from .display import memory_of, shown_frame, to_display
 
         self.executing = True
+        started = time.perf_counter()
         try:
             outcome = self.kernel.run(code)
         finally:
             self.executing = False
+        seconds = time.perf_counter() - started
         self._inspected = (None, None)
         if self.resolver is not None:
             self.resolver.invalidate(sources)
         display = None
+        memory = None
         self.shown.pop(key, None)
         if outcome.has_value:
+            memory = memory_of(outcome.value)
             try:
                 shown = shown_frame(outcome.value)
                 display = to_display(outcome.value, shown)
@@ -79,7 +84,8 @@ class Service:
                     self.shown[key] = shown
             except Exception as e:  # noqa: BLE001
                 display = {"type": "text", "text": f"<cannot display: {e!r}>"}
-        return {"stdout": outcome.stdout, "error": outcome.error, "display": display, "count": self.kernel.count}
+        return {"stdout": outcome.stdout, "error": outcome.error, "display": display, "count": self.kernel.count,
+                "seconds": seconds, "memory": memory}
 
     def complete(self, text: str, cursor: int, line: int, column: int, sources: list[str]) -> dict[str, Any]:
         if self.resolver is None:

@@ -166,7 +166,28 @@ class CodeArea(TextArea):
         # Ctrl+/ is unreliable: terminals send it as Ctrl+_ (kitty keeps that for zooming out), or not
         # at all where / needs Shift. Ctrl+# is what editors use for this on a German keyboard.
         Binding("ctrl+number_sign", "toggle_comment", "Comment / uncomment", show=False),
+        Binding("ctrl+k", "cut_line", "Cut line", show=False),  # as in nano, not Textual's "to line end"
     ]
+
+    _cutting = False  # the last key was Ctrl+K: the next one adds to what was cut
+
+    def action_cut_line(self) -> None:
+        """Ctrl+K cuts the cursor's line, or every selected line, to the clipboard; in a row, they add up."""
+        if self.read_only:
+            return
+        result = self._delete_cursor_line()
+        if result is None:
+            return
+        text = result.replaced_text
+        if not text.endswith("\n"):
+            text += "\n"  # the last line has no line break of its own: pasted, it should still be a line
+        self.app.copy_to_clipboard((self.app.clipboard if self._cutting else "") + text)
+        self._cutting = True
+        row = self.cursor_location[0]
+        self.move_cursor((row, 0))
+
+    def on_mouse_down(self) -> None:
+        self._cutting = False
 
     def action_toggle_comment(self) -> None:
         """Ctrl+# comments out the cursor's line or the selected lines, or uncomments them."""
@@ -251,6 +272,8 @@ class CodeArea(TextArea):
             super().action_cursor_down(select)
 
     async def _on_key(self, event: events.Key) -> None:
+        if event.key != "ctrl+k":
+            self._cutting = False
         menu = self.menu
         if menu.visible:
             if event.key in ("tab", "enter"):
@@ -610,9 +633,17 @@ class Cell(Vertical):
         self.update_header()
 
     def update_header(self, status: str = "") -> None:
+        """`[3] title  0.42 s · 12.3 MB`: the run's time and the result's size, while the count stands."""
         n = f"[{self.count}]" if self.count is not None else "[ ]"
         title = f" {self.title}" if self.title else ""
-        self.header.update(Text(f"{n}{title}  {status}".rstrip()))
+        t = Text(f"{n}{title}")
+        if status:
+            t.append(f"  {status}")
+        elif self.count is not None and self.outcome is not None:
+            facts = run_facts(self.outcome)
+            if facts:
+                t.append(f"  {facts}", style="dim")
+        self.header.update(t)
 
     def source(self) -> cellfile.CellSource:
         return cellfile.CellSource(self.area.text, self.title)
@@ -629,6 +660,36 @@ class Cell(Vertical):
             parts.append(Text(outcome["error"].rstrip("\n"), style="red"))
         self.output.set(parts, None if outcome.get("error") else outcome.get("display"))
         self.update_header()
+
+
+def run_facts(outcome: dict) -> str:
+    """`0.42 s · 12.3 MB`, from what the kernel measured; empty if it measured nothing."""
+    parts = []
+    if outcome.get("seconds") is not None:
+        parts.append(format_seconds(outcome["seconds"]))
+    memory = outcome.get("memory")
+    if memory:
+        parts.append(("≥ " if memory.get("approx") else "") + format_bytes(memory["bytes"]))
+    return " · ".join(parts)
+
+
+def format_seconds(s: float) -> str:
+    if s < 1:
+        return f"{s * 1000:.0f} ms"
+    if s < 60:
+        return f"{s:.1f} s"
+    m, s = divmod(round(s), 60)
+    return f"{m} min {s} s" if m < 60 else f"{m // 60} h {m % 60} min"
+
+
+def format_bytes(n: int) -> str:
+    """Binary units, as pandas' `info()` counts them."""
+    size = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
 
 
 def format_hint(about: dict | None, style: str = "") -> Text | str:
