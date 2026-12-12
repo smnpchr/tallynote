@@ -167,6 +167,33 @@ def test_unrun_derived_frame_is_inferred():
     assert {"country", "segment"} <= set(labels(res))
 
 
+def test_a_parameter_gets_the_columns_of_every_frame(ns):
+    code = 'def top(frame, n):\n    return frame["'
+    res = run(code, ns)
+    assert {"country", "status", "amount", "capital"} <= set(labels(res))
+    assert labels(res).count("country") == 1  # pooled, not repeated
+    assert "frame is not a known variable" in res.title
+    country = next(c for c in res.items if c.label == "country")
+    assert country.meta.endswith("df, other")  # where each column comes from
+    res = run('def top(frame):\n    return frame[frame["status"] == "a', ns)
+    assert labels(res) == ["active"]  # values come from the frames with that column
+    res = run('def top(frame):\n    return frame.query("cou', ns)
+    assert labels(res) == ["country"]
+
+
+def test_a_known_name_that_is_no_frame_gets_no_pooled_columns(ns):
+    ns = {**ns, "lookup": {"a": 1}}
+    res = run('lookup["', ns)
+    assert "capital" not in labels(res)
+    res = run("def f(frame):\n    frame.cou", ns)  # attributes are not pooled: a parameter may be anything
+    assert "country" not in labels(res)
+    for src in ('lookup = {"a": 1}', "lookup = dict(a=1)", "def f():\n    lookup = [1, 2]"):  # not run yet
+        res = run('lookup["', {"pd": pd, "df": ns["df"]}, [src])
+        assert "country" not in labels(res), src
+    code = 'def f(frame):\n    sub = frame[frame.amount > 1]\n    return sub["'  # derived from a parameter
+    assert "country" in labels(run(code, ns, [code]))
+
+
 def test_usecols_completion(ns):
     res = run('pd.read_csv("orders.csv", usecols=["', {"pd": pd}, [], SAMPLES)
     assert "order date" in labels(res)

@@ -55,6 +55,8 @@ def _columns(ctx: Context, resolver: Resolver, text: str, cursor: int) -> Result
     else:
         censuses = [resolver.census(f) for f in ctx.frames]
         label = " ∩ ".join(ctx.frames)
+        if len(ctx.frames) == 1 and censuses[0] is None and resolver.unknown(ctx.frames[0]):
+            return _pooled_columns(ctx, resolver, text, cursor)
     if not censuses or any(c is None for c in censuses):
         return Result([], f"{label}: no data known — run the cell that defines it", ctx)
     first = censuses[0]
@@ -67,12 +69,7 @@ def _columns(ctx: Context, resolver: Resolver, text: str, cursor: int) -> Result
         if col.name not in common:
             continue
         name = str(col.name)
-        if ctx.query:
-            insert = name if name.isidentifier() else f"`{name}`"
-            if text[ctx.start: ctx.start + 1] == "`":
-                insert = f"`{name}`"
-        else:
-            insert = _escape(name, ctx.quote) + close
+        insert = _column_insert(name, ctx, text, close)
         meta = col.describe() if len(censuses) == 1 else " / ".join(c.columns[col.name].dtype for c in censuses)
         items.append(Completion(insert, name, meta, col.group, ctx.start))
     title = f"columns of {label} · {first.source}"
@@ -83,9 +80,71 @@ def _columns(ctx: Context, resolver: Resolver, text: str, cursor: int) -> Result
 # -- values ---------------------------------------------------------------------------
 
 
+def _column_insert(name: str, ctx: Context, text: str, close: str) -> str:
+    if ctx.query:
+        if not name.isidentifier() or text[ctx.start: ctx.start + 1] == "`":
+            return f"`{name}`"
+        return name
+    return _escape(name, ctx.quote) + close
+
+
+def _pooled_columns(ctx: Context, resolver: Resolver, text: str, cursor: int) -> Result:
+    """The columns of every frame, for a name nothing binds (a function's parameter)."""
+    expr = ctx.frames[0]
+    frames = resolver.frames()
+    if not frames:
+        return Result([], f"{expr} is not a known variable, and no frame is known yet", ctx)
+    pooled: dict[str, tuple[Any, list[str]]] = {}
+    for name, census in frames:
+        for col in _ranked(census):
+            pooled.setdefault(str(col.name), (col, []))[1].append(name)
+    close = _closing(text, cursor, ctx.quote) if not ctx.query else ""
+    items = [Completion(_column_insert(label, ctx, text, close), label, f"{col.dtype} · {', '.join(names)}",
+                        col.group, ctx.start)
+             for label, (col, names) in pooled.items()]
+    items.sort(key=lambda c: GROUP_ORDER[c.group])
+    title = f"columns of any frame · {expr} is not a known variable"
+    return Result(_filtered(items, ctx.frag.lstrip("`")), title, ctx)
+
+
+def _pooled_values(ctx: Context, resolver: Resolver, text: str, cursor: int) -> Result:
+    """Values of a column of a name nothing binds: from every frame that has such a column."""
+    where = f"{ctx.frames[0]}[{ctx.column!r}]"
+    counts: dict[Any, int] = {}
+    owners = []
+    for name, census in resolver.frames():
+        key = _find_column(census, ctx.column)
+        if key is None:
+            continue
+        owners.append(name)
+        for v, n in census.values(key):
+            try:
+                counts[v] = counts.get(v, 0) + n
+            except TypeError:  # unhashable: a dict or a list in the column
+                continue
+    if not owners:
+        return Result([], f"{ctx.column!r} is not a column of any known frame", ctx)
+    close = _closing(text, cursor, ctx.quote) if ctx.quote else ""
+    items = []
+    for v, n in sorted(counts.items(), key=lambda kv: -kv[1]):
+        if ctx.quote is not None:
+            if not isinstance(v, str):
+                continue
+            insert = _escape(v, ctx.quote) + close
+        else:
+            insert = _literal(v)
+            if insert is None:
+                continue
+        items.append(Completion(insert, _short_label(v), f"{n:,} ×", "value", ctx.start))
+    title = f"values of {where} · from {', '.join(owners)} · {ctx.frames[0]} is not a known variable"
+    return Result(_filtered(items, ctx.frag, keep_order=True), title, ctx)
+
+
 def _values(ctx: Context, resolver: Resolver, text: str, cursor: int) -> Result:
     census = resolver.census(ctx.frames[0])
     where = f"{ctx.frames[0]}[{ctx.column!r}]"
+    if census is None and resolver.unknown(ctx.frames[0]):
+        return _pooled_values(ctx, resolver, text, cursor)
     if census is None:
         return Result([], f"{where}: no data known — run the cell that defines it", ctx)
     col_key = _find_column(census, ctx.column)

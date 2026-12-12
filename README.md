@@ -73,6 +73,12 @@ Where the data comes from, as shown in the list's header line:
   such classes are described by their class alone, and default values in signatures
   are shown by type unless pandas, numpy or Python define them. Frames over 200k
   rows are cut to their head for this.
+- **any frame**: a name nothing binds, like a function's parameter
+  (`def top(frame): frame["`), offers the columns of every frame in the notebook,
+  each with the frames that have it; values come from the frames with that column.
+  Only in string positions (`["`, `query("`, `groupby("`, …), not after `frame.`, and
+  never for a name bound to something else: a live value that is no frame, or a
+  literal assignment like `lookup = {...}` or `dict(...)`, even before its cell has run.
 
 ## What is this? Types at a glance
 

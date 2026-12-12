@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import functools
 import os
+import re
 import types
 from typing import Any
 
@@ -156,6 +157,18 @@ class _GuardAttributes(ast.NodeTransformer):
             ast.Call(ast.Name(_GUARD, ast.Load()), [node.value, ast.Constant(node.attr)], []), node)
 
 
+_LITERALS = (ast.Dict, ast.DictComp, ast.List, ast.ListComp, ast.Set, ast.SetComp, ast.Tuple,
+             ast.GeneratorExp, ast.Constant, ast.JoinedStr, ast.Lambda)
+_BUILTIN_TYPES = {"dict", "list", "set", "frozenset", "tuple", "str", "int", "float", "bool", "bytes", "range"}
+
+
+def _clearly_not_a_frame(rhs: ast.expr) -> bool:
+    """`{...}`, `[...]`, `"..."`, `dict(...)`: what is assigned can be seen not to be a frame."""
+    if isinstance(rhs, _LITERALS):
+        return True
+    return isinstance(rhs, ast.Call) and isinstance(rhs.func, ast.Name) and rhs.func.id in _BUILTIN_TYPES
+
+
 def as_frame(obj: Any) -> pd.DataFrame | None:
     if isinstance(obj, pd.DataFrame):
         return obj
@@ -212,6 +225,24 @@ class Resolver:
                 if c:
                     out.append((name, c))
         return out
+
+    def unknown(self, expr: str) -> bool:
+        """True if `expr` starts with a name nothing binds: a function's parameter, say.
+
+        Such a frame's columns cannot be known, so completion pools those of every frame.
+        A name bound to something that is not a frame is not unknown: a live value, or an
+        assignment of a literal (`lookup = {...}`) in any cell, run or not.
+        """
+        m = re.match(r"\s*([A-Za-z_]\w*)", expr)
+        if not m:
+            return False
+        root = m.group(1)
+        if root in self.namespace or root in ("pd", "pandas"):
+            return False
+        rhs = self._static_assignments().get(root)
+        if rhs is not None and _clearly_not_a_frame(rhs):
+            return False
+        return self.census(root) is None
 
     # -- resolution ------------------------------------------------------------------
 
