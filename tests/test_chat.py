@@ -1,0 +1,400 @@
+"""Chat: the context a model gets, code taken from replies, and a fake OpenAI-compatible server."""
+
+import asyncio
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from tallynote import llm
+from tallynote.chat import build_context, code_blocks, describe_frame
+
+REPLY = "Filter it like this:\n\n```python\nbig = orders[orders.amount > 100]\n```\n\nThat keeps large orders."
+
+
+class FakeModel(BaseHTTPRequestHandler):
+    requests: list = []
+    reply = REPLY
+
+    def log_message(self, *args):  # quiet
+        pass
+
+    def do_GET(self):
+        if self.path == "/v1/models":
+            self._json({"data": [{"id": "local-coder"}, {"id": "local-chat"}]})
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        FakeModel.requests.append({"path": self.path, "body": body, "auth": self.headers.get("Authorization")})
+        if self.path != "/v1/chat/completions":
+            self.send_error(404)
+            return
+        if body["model"] == "missing":
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": {"message": "no such model"}}).encode())
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for i in range(0, len(self.reply), 7):
+            chunk = {"choices": [{"delta": {"content": self.reply[i:i + 7]}}]}
+            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+
+    def _json(self, data):
+        payload = json.dumps(data).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+@pytest.fixture
+def server(monkeypatch, tmp_path):
+    FakeModel.requests = []
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), FakeModel)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{httpd.server_port}"
+    monkeypatch.setenv("TALLYNOTE_LLM_URL", url)
+    monkeypatch.delenv("TALLYNOTE_LLM_MODEL", raising=False)
+    monkeypatch.delenv("TALLYNOTE_LLM_KEY", raising=False)
+    monkeypatch.delenv("TALLYNOTE_LLM_PROVIDER", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))  # no settings file of the user's
+    yield url
+    httpd.shutdown()
+
+
+class FakeClaude(BaseHTTPRequestHandler):
+    """The Messages API's streaming answer, as the anthropic SDK reads it."""
+    requests: list = []
+    reply = REPLY
+    stop_reason = "end_turn"
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        FakeClaude.requests.append({"path": self.path, "body": body, "key": self.headers.get("x-api-key") or
+                                    (self.headers.get("Authorization") or "").removeprefix("Bearer "),
+                                    "beta": self.headers.get("anthropic-beta")})
+        if body["model"] == "missing":
+            payload = json.dumps({"type": "error", "error": {"type": "not_found_error",
+                                                             "message": "model: missing"}}).encode()
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+        def event(kind, data):
+            self.wfile.write(f"event: {kind}\ndata: {json.dumps({'type': kind, **data})}\n\n".encode())
+
+        usage = {"input_tokens": 10, "output_tokens": 0}
+        event("message_start", {"message": {"id": "msg_1", "type": "message", "role": "assistant",
+                                            "model": body["model"], "content": [], "stop_reason": None,
+                                            "stop_sequence": None, "usage": usage}})
+        event("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}})
+        for i in range(0, len(self.reply), 7):
+            event("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": self.reply[i:i + 7]}})
+        event("content_block_stop", {"index": 0})
+        event("message_delta", {"delta": {"stop_reason": self.stop_reason, "stop_sequence": None},
+                                "usage": {"output_tokens": 20}})
+        event("message_stop", {})
+
+
+@pytest.fixture
+def claude(monkeypatch, tmp_path):
+    pytest.importorskip("anthropic")
+    FakeClaude.requests = []
+    FakeClaude.stop_reason = "end_turn"
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), FakeClaude)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    for var in ("TALLYNOTE_LLM_URL", "TALLYNOTE_LLM_MODEL", "TALLYNOTE_LLM_KEY", "TALLYNOTE_LLM_PROVIDER",
+                "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    yield f"http://127.0.0.1:{httpd.server_port}"
+    httpd.shutdown()
+
+
+# -- the client ----------------------------------------------------------------------
+
+
+def test_endpoint_takes_urls_with_and_without_v1():
+    assert llm.endpoint("http://h:4000", "models") == "http://h:4000/v1/models"
+    assert llm.endpoint("http://h:4000/v1/", "chat/completions") == "http://h:4000/v1/chat/completions"
+
+
+ENV = ("TALLYNOTE_LLM", "TALLYNOTE_LLM_URL", "TALLYNOTE_LLM_MODEL", "TALLYNOTE_LLM_KEY",
+       "TALLYNOTE_LLM_PROVIDER", "HF_TOKEN", "HF_HOME")
+
+
+@pytest.fixture
+def clean_env(monkeypatch, tmp_path):
+    for var in ENV:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))  # no token file of the user's
+
+
+def test_built_in_connections_need_no_settings(clean_env, tmp_path):
+    settings = llm.load_settings(str(tmp_path / "none.toml"))
+    assert list(settings.connections) == ["claude", "huggingface"] and settings.get() is None
+    claude = settings.get("claude")
+    assert (claude.provider, claude.url, claude.where, claude.models[0]) == (
+        "anthropic", None, "Claude API", "claude-sonnet-5-5")
+    with pytest.raises(llm.LLMError, match="no connection 'nope'"):
+        settings.get("nope")
+
+
+def test_keys_come_from_a_variable_or_a_file(clean_env, monkeypatch, tmp_path):
+    hf = llm.load_settings(str(tmp_path / "none.toml")).get("huggingface")
+    assert hf.key is None and hf.key_hint().startswith("$HF_TOKEN or ")
+    (tmp_path / "hf").mkdir()
+    (tmp_path / "hf" / "token").write_text("hf_file\n")
+    assert hf.key == "hf_file"
+    monkeypatch.setenv("HF_TOKEN", "hf_env")
+    assert hf.key == "hf_env"  # the variable comes first
+
+
+def test_connections_from_the_file(clean_env, monkeypatch, tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("""
+[llm]
+use = "local"
+context_tokens = 2000
+
+[llm.local]
+url = "http://file:4000"
+models = ["a", "b"]
+
+[llm.claude]
+model = "claude-haiku-5-5"
+effort = "medium"
+""")
+    settings = llm.load_settings(str(path))
+    local = settings.get()
+    assert (local.name, local.url, local.context_tokens, llm.list_models(local)) == (
+        "local", "http://file:4000", 2000, ["a", "b"])
+    claude = settings.get("claude")  # the built-in one, changed
+    assert (claude.provider, claude.model, claude.effort, claude.context_tokens) == (
+        "anthropic", "claude-haiku-5-5", "medium", 2000)
+    monkeypatch.setenv("TALLYNOTE_LLM", "claude")
+    assert llm.load_settings(str(path)).get().name == "claude"
+
+
+def test_the_older_single_connection_form_and_the_environment(clean_env, monkeypatch, tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[llm]\nurl = "http://file:4000"\nmodel = "m"\n')
+    cfg = llm.load_settings(str(path)).get()
+    assert (cfg.name, cfg.url, cfg.model) == ("default", "http://file:4000", "m")
+    monkeypatch.setenv("TALLYNOTE_LLM_URL", "http://env:4000")
+    monkeypatch.setenv("TALLYNOTE_LLM_KEY", "sk-1")
+    cfg = llm.load_settings(str(path)).get()
+    assert (cfg.name, cfg.url, cfg.key) == ("env", "http://env:4000", "sk-1")  # the environment wins
+
+
+def test_bad_settings_say_what_is_wrong(clean_env, tmp_path):
+    path = tmp_path / "config.toml"
+    for text, message in [('[llm.x]\nprovider = "gemini"\nurl = "u"\n', "unknown provider"),
+                          ('[llm.x]\nmodel = "m"\n', "needs a url"),
+                          ('[llm.x]\nurl = "u"\ntoken = "t"\n', "unknown setting token")]:
+        path.write_text(text)
+        with pytest.raises(llm.LLMError, match=message):
+            llm.load_settings(str(path))
+
+
+def test_streaming_a_reply_and_listing_models(server):
+    cfg = llm.Connection("t", url=server, key_value="sk-test")
+    assert llm.list_models(cfg) == ["local-coder", "local-chat"]
+    pieces = list(llm.stream_chat(cfg, "local-coder", [{"role": "user", "content": "hi"}]))
+    assert len(pieces) > 1 and "".join(pieces) == REPLY
+    sent = FakeModel.requests[-1]
+    assert sent["body"]["stream"] and sent["body"]["model"] == "local-coder" and sent["auth"] == "Bearer sk-test"
+
+
+def test_errors_say_what_went_wrong(server):
+    with pytest.raises(llm.LLMError, match="no such model"):
+        list(llm.stream_chat(llm.Connection("t", url=server), "missing", []))
+    with pytest.raises(llm.LLMError, match="cannot reach"):
+        llm.list_models(llm.Connection("t", url="http://127.0.0.1:9"))
+
+
+def test_streaming_from_claude(claude):
+    cfg = llm.Connection("c", url=claude, key_value="sk-ant-test", provider="anthropic")
+    messages = [{"role": "system", "content": "You help."}, {"role": "user", "content": "hi"}]
+    pieces = list(llm.stream_chat(cfg, "claude-haiku-5-5", messages))
+    assert len(pieces) > 1 and "".join(pieces) == REPLY
+    sent = FakeClaude.requests[-1]
+    assert sent["path"].startswith("/v1/messages") and sent["key"] == "sk-ant-test"
+    body = sent["body"]
+    assert body["system"] == "You help." and body["messages"] == [{"role": "user", "content": "hi"}]
+    assert body["output_config"] == {"effort": "low"} and body["stream"]
+    assert "fallbacks" not in body  # Haiku has no server-side fallback
+
+    list(llm.stream_chat(cfg, "claude-sonnet-5-5", messages))
+    sent = FakeClaude.requests[-1]
+    assert sent["body"]["fallbacks"] == "default" and "server-side-fallback" in sent["beta"]
+
+
+def test_claude_errors_say_what_went_wrong(claude):
+    cfg = llm.Connection("c", url=claude, key_value="sk-ant-test", provider="anthropic")
+    with pytest.raises(llm.LLMError, match="no model missing"):
+        list(llm.stream_chat(cfg, "missing", [{"role": "user", "content": "hi"}]))
+    FakeClaude.stop_reason = "refusal"
+    with pytest.raises(llm.LLMError, match="declined"):
+        list(llm.stream_chat(cfg, "claude-haiku-5-5", [{"role": "user", "content": "hi"}]))
+    with pytest.raises(llm.LLMError, match="no Claude API key"):
+        list(llm.stream_chat(llm.Connection("c", url=claude, provider="anthropic"), "claude-haiku-5-5",
+                             [{"role": "user", "content": "hi"}]))
+
+
+# -- context and code ------------------------------------------------------------------
+
+ORDERS = {"kind": "census", "name": "orders", "rows": 5000, "source": "live", "columns": [
+    {"name": "country", "dtype": "str", "null": "3%", "top": "DE 2,100, AT 900", "group": "populated"},
+    {"name": "amount", "dtype": "float64", "null": "", "top": "1.5 … 980", "group": "populated"},
+]}
+
+
+def test_a_frame_is_described_compactly():
+    assert describe_frame(ORDERS) == ("DataFrame orders: 5,000 rows (live)\n"
+                                      "  country: str · 3% null · DE 2,100, AT 900\n"
+                                      "  amount: float64 · 1.5 … 980")
+
+
+def test_context_puts_frames_first_and_keeps_to_the_budget():
+    cells = [f"step_{i} = {i}" for i in range(40)]
+    ctx = build_context([ORDERS], cells, current=20, error="KeyError: 'amount_eur'", budget_tokens=500)
+    assert "DataFrame orders" in ctx.text and ctx.frames == 1
+    assert "# %% cell 21 (the cell being edited)\nstep_20 = 20\nIts last run failed:\nKeyError" in ctx.text
+    assert 0 < ctx.cells < 40 and ctx.cells_left_out == 40 - ctx.cells  # nearest cells first, the rest left out
+    assert "step_19" in ctx.text and "step_0 =" not in ctx.text
+    assert ctx.tokens <= 500 and "left out: budget" in ctx.summary()
+    empty = build_context([], ["x = 1"], current=0, error=None, budget_tokens=500)
+    assert "None yet" in empty.text and empty.cells == 1
+
+
+def test_only_python_code_blocks_are_taken():
+    reply = "```python\na = 1\n```\n```bash\npip install x\n```\n```\nb = 2\n```"
+    assert code_blocks(reply) == ["a = 1", "b = 2"]
+    assert code_blocks("no code here") == []
+
+
+# -- in the app --------------------------------------------------------------------------
+
+
+def test_asking_in_the_chat_and_inserting_its_code(server, tmp_path):
+    from tallynote.app import PandasEdit
+    from tallynote.chatpanel import ChatPanel
+
+    path = tmp_path / "nb.py"
+    path.write_text("# %%\nimport pandas as pd\norders = pd.DataFrame({'amount': [50.0, 150.0]})\n")
+
+    async def run():
+        app = PandasEdit(str(path))
+        async with app.run_test(size=(140, 40)) as pilot:
+            cell = app.cells()[0]
+            cell.area.focus()
+            await pilot.press("ctrl+j")
+            for _ in range(200):
+                if cell.count is not None:
+                    break
+                await pilot.pause(0.05)
+            await pilot.press("f6")
+            chat = app.query_one(ChatPanel)
+            assert chat.display and app.focused.id == "chat-input"
+            await pilot.press(*"big orders?", "enter")
+            for _ in range(200):
+                if chat.replies:
+                    break
+                await pilot.pause(0.05)
+            assert chat.replies == [REPLY] and chat.model == "local-coder"
+            system = FakeModel.requests[-1]["body"]["messages"][0]["content"]
+            assert "DataFrame orders: 2 rows" in system and "amount: float64" in system
+            await pilot.press("f7")
+            await pilot.pause()
+            assert [c.area.text for c in app.cells()][1] == "big = orders[orders.amount > 100]"
+            await pilot.press("ctrl+z")
+            await pilot.pause()
+            assert len(app.cells()) == 1
+            await pilot.press("shift+f7")  # a preview of the change first
+            await pilot.pause()
+            assert type(app.screen).__name__ == "ReplaceDialog"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.cells()[0].area.text == "big = orders[orders.amount > 100]"
+
+    asyncio.run(run())
+
+
+def test_without_settings_the_chat_explains_them(monkeypatch, tmp_path):
+    from tallynote.app import PandasEdit
+    from tallynote.chatpanel import ChatPanel
+
+    for var in ENV:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    async def run():
+        app = PandasEdit(str(tmp_path / "nb.py"))
+        async with app.run_test() as pilot:
+            await pilot.press("f6", *"hello", "enter")
+            await pilot.pause()
+            chat = app.query_one(ChatPanel)
+            notes = [str(w.content) for w in chat.log_view.children]
+            assert any("Chat: connect to claude" in n for n in notes) and not chat.history
+
+    asyncio.run(run())
+
+
+def test_switching_connections_keeps_the_conversation(server, claude, monkeypatch, tmp_path):
+    from tallynote.app import PandasEdit
+    from tallynote.chatpanel import ChatPanel
+
+    monkeypatch.delenv("TALLYNOTE_LLM_URL", raising=False)
+    config = tmp_path / "config" / "tallynote"
+    config.mkdir(parents=True)
+    (config / "config.toml").write_text(f"""
+[llm]
+use = "local"
+
+[llm.local]
+url = "{server}"
+
+[llm.claude]
+url = "{claude}"
+key = "sk-ant-test"
+""")
+
+    async def ask(pilot, chat, text, n):
+        await pilot.press(*text, "enter")
+        for _ in range(200):
+            if len(chat.replies) == n:
+                return
+            await pilot.pause(0.05)
+
+    async def run():
+        app = PandasEdit(str(tmp_path / "nb.py"))
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.press("f6")
+            chat = app.query_one(ChatPanel)
+            await ask(pilot, chat, "first", 1)
+            assert chat.model == "local-coder" and chat.offer() == (["claude", "huggingface", "local"], "local")
+            chat.use_connection("claude")
+            await ask(pilot, chat, "second", 2)
+            assert chat.model == "claude-sonnet-5-5"
+            sent = FakeClaude.requests[-1]["body"]["messages"]
+            assert [m["content"] for m in sent] == ["first", REPLY, "second"]
+
+    asyncio.run(run())

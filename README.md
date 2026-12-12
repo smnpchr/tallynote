@@ -133,6 +133,59 @@ why: joined[(joined.country == "DE") & (joined.status == "Active")]
   no 'Active' here; did you mean 'active'?
 ```
 
+## Chat (F6)
+
+F6 opens a chat with a model, reached over a named *connection*. Two are built
+in and need no settings:
+
+| connection | needs |
+|---|---|
+| `claude` | `pip install 'tallynote[claude]'` and `ANTHROPIC_API_KEY` (or `ant auth login`) |
+| `huggingface` | `HF_TOKEN`, or the token file `huggingface-cli login` writes |
+
+Ctrl+P → "Chat: connect to …" switches connection, and "Chat model: …" switches model,
+at any time; the conversation so far goes along to the next one. To start with one
+every time, and to add your own (a LiteLLM proxy, a local server, any
+OpenAI-compatible URL), use `~/.config/tallynote/config.toml`:
+
+```toml
+[llm]
+use = "claude"             # the connection to start with; TALLYNOTE_LLM=<name> overrides
+context_tokens = 6000      # how much notebook and data a question may carry
+
+[llm.claude]               # change a built-in connection
+model = "claude-haiku-5-5" # else claude-sonnet-5-5; the palette also offers Opus 5.5
+effort = "low"             # low (the default), medium, high, xhigh or max
+
+[llm.local]                # a connection of your own
+url = "http://localhost:4000"
+model = "qwen2.5-coder"    # else the first model the endpoint lists
+models = ["qwen2.5-coder", "llama3.3"]   # optional: what the palette offers
+
+[llm.work]
+url = "https://llm.example.com/v1"
+key_env = "WORK_LLM_KEY"   # the key: key_env (a variable), key_file (a file) or key
+```
+
+A connection takes `provider` (`"openai"`, the default, or `"anthropic"`), `url`,
+`model`, `models`, `effort`, `context_tokens` and a key. Claude connections can
+have a `url` too, for a proxy. If Sonnet or Opus declines a question, Anthropic
+retries it on a fallback model; Haiku has no fallback. For a one-off from the
+shell, `TALLYNOTE_LLM_URL`, `_PROVIDER`, `_MODEL` and `_KEY` make a connection
+called `env` and start with it. The older form, `url` and `model` right under
+`[llm]`, still works as a connection called `default`.
+
+Each question carries the census of every frame (columns, types, missing share,
+most frequent values or the range; no rows), the cells, nearest to the one being
+edited first, and that cell's last error, as far as `context_tokens` allows. The
+line under the question says what was sent; "Chat: show what is sent" in the command
+palette shows all of it. Code in a reply goes into the notebook only when asked:
+F7 inserts its code blocks as new cells below the cell edited last, Shift+F7
+replaces that cell after showing the change; the links under the reply do the same
+for older replies. Nothing runs by itself, and Ctrl+Z takes an insert or a replace
+back. Esc stops a reply (once the next piece of it arrives) or leaves the chat. The
+command palette also starts a new conversation. The conversation lives only as long as the session.
+
 ## Undo
 
 Each cell keeps its own history of typing, up to 50 steps. Deleting or
@@ -168,6 +221,8 @@ The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
 | F1 | help: signature and docstring of what is under the cursor, or of the call it is in; F1 again scrolls the panel, Esc closes it |
 | F2 | census of the frame under the cursor (otherwise all frames) |
 | F3 | why is this expression empty |
+| F6 | chat with a model about the notebook; F6 again goes back to the code and into the chat |
+| F7, Shift+F7 | insert the latest chat reply's code as cells below, replace the cell with it |
 | Ctrl+N, F8 | new cell below, delete cell |
 | F9, F10 | split the cell at the cursor, join the cell below into this one |
 | Ctrl+Z, Ctrl+Y | undo, redo: typing per cell; cell operations (delete, insert, replace all) notebook-wide, see below |
@@ -195,6 +250,8 @@ fallback key.
 | `why.py` | step decomposition and hints |
 | `help.py` | kernel side: F1 help and the signatures for parameter hints |
 | `calltip.py` | parameter hints: the call and argument at the cursor, the line to show |
+| `llm.py` | chat model settings; streaming clients for Claude (the optional `anthropic` package) and for OpenAI-compatible URLs (standard library only) |
+| `chat.py`, `chatpanel.py` | what a question tells the model, code taken from replies; the chat panel |
 | `indent.py` | indentation for Enter, Backspace, Tab and `else:`, from incomplete code |
 | `pairs.py` | brackets and quotes that close themselves: when to pair, step over, delete or wrap |
 | `history.py` | undo/redo of cell operations, by stable cell id |

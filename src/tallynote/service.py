@@ -203,6 +203,13 @@ class Service:
         if self.executing:
             raise KeyboardInterrupt
 
+    def schemas(self, sources: list[str]) -> list[dict[str, Any]]:
+        """The census of every frame: what a chat model is told about the data."""
+        if self.resolver is None:
+            return []
+        self.resolver.sources = sources
+        return [self.census(name, sources) for name, _ in self.resolver.frames()]
+
 
 def main(proto_in: BinaryIO, proto_out: BinaryIO) -> None:
     service = Service()
@@ -217,6 +224,7 @@ def main(proto_in: BinaryIO, proto_out: BinaryIO) -> None:
         "rows": service.rows,
         "help": service.help,
         "signatures": service.signatures,
+        "schemas": service.schemas,
     }
     while True:
         try:

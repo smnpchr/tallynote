@@ -1,4 +1,4 @@
-"""Modal dialogs: unsaved changes on quit, and asking for a file name."""
+"""Modal dialogs: unsaved changes on quit, asking for a file name, replacing a cell."""
 
 from __future__ import annotations
 
@@ -88,3 +88,52 @@ class FileNameDialog(ModalScreen[str | None]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+class ReplaceDialog(ModalScreen[bool]):
+    """Shows how a cell would change; returns True to replace it."""
+
+    DEFAULT_CSS = DIALOG_CSS.format(name="ReplaceDialog") + """
+    ReplaceDialog > Vertical { width: 90%; max-height: 90%; }
+    ReplaceDialog VerticalScroll { height: auto; max-height: 30; margin-bottom: 1; }
+    """
+    BINDINGS = [
+        Binding("enter,y", "choose(True)", "Replace", show=False),
+        Binding("escape,n", "choose(False)", "Cancel", show=False),
+    ]
+
+    def __init__(self, old: str, new: str, title: str) -> None:
+        super().__init__()
+        self.old, self.new, self.title_text = old, new, title
+
+    def compose(self) -> ComposeResult:
+        from textual.containers import VerticalScroll
+
+        with Vertical():
+            yield Static(Text(self.title_text), classes="title")
+            yield VerticalScroll(Static(diff_text(self.old, self.new)))
+            with Horizontal():
+                yield Button("Cancel  Esc", id="cancel")
+                yield Button("Replace  Enter", id="replace", variant="primary")
+
+    def on_mount(self) -> None:
+        self.query_one("#replace", Button).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.dismiss(event.button.id == "replace")
+
+    def action_choose(self, choice: bool) -> None:
+        self.dismiss(choice)
+
+
+def diff_text(old: str, new: str) -> Text:
+    """The change as a unified diff: removed lines red, added green."""
+    import difflib
+
+    out = Text()
+    lines = list(difflib.unified_diff(old.splitlines(), new.splitlines(), "cell", "suggestion", lineterm="", n=2))
+    for line in lines[2:]:  # the file header lines say nothing here
+        style = "green" if line.startswith("+") else "red" if line.startswith("-") else "cyan" if line.startswith("@@") else ""
+        out.append(line + "\n", style=style)
+    return out if lines else Text("(no change)", style="dim")

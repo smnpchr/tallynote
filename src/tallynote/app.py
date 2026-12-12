@@ -27,9 +27,10 @@ from . import indent, pairs
 from .client import KernelClient, KernelError, find_python
 from .calltip import CallSite, call_sites, format_call
 from .context import expr_before, lex
-from .dialogs import FileNameDialog, QuitDialog
-from .history import (CellState, DeleteCell, History, InsertCell, JoinCells, Operation, SplitCell,
-                      join_texts, split_text)
+from .chatpanel import ChatPanel
+from .dialogs import FileNameDialog, QuitDialog, ReplaceDialog
+from .history import (CellState, DeleteCell, History, InsertCell, JoinCells, Operation, ReplaceTexts,
+                      SplitCell, join_texts, split_text)
 from .protocol import Completion, KernelGone
 from .searchbar import SearchBar
 
@@ -410,6 +411,9 @@ class CodeArea(TextArea):
 
     def on_blur(self) -> None:
         self.border_subtitle = ""  # the type hint belongs to the cell being edited
+
+    def on_focus(self) -> None:
+        self.app.last_area = self  # type: ignore[attr-defined]  # where chat code goes
 
 
 class Output(Static):
@@ -942,6 +946,9 @@ class PandasEdit(App):
         Binding("f1", "help", "Help", priority=True),
         Binding("f2", "census", "Census", priority=True),
         Binding("f3", "why", "Why empty", priority=True),
+        Binding("f6", "chat", "Chat", priority=True),
+        Binding("f7", "chat_insert(-1)", "Insert chat code", priority=True, show=False),
+        Binding("shift+f7", "chat_replace(-1)", "Replace cell with chat code", priority=True, show=False),
         Binding("ctrl+n", "new_cell", "New cell", priority=True),
         Binding("f8", "delete_cell", "Delete cell", priority=True, show=False),
         Binding("f9", "split_cell", "Split cell", priority=True, show=False),
@@ -983,6 +990,7 @@ class PandasEdit(App):
                 self.cell_list = [Cell(s) for s in self.initial]
                 yield VerticalScroll(*self.cell_list, id="notebook")
                 yield VerticalScroll(Static(id="panel-body"), id="panel")
+                yield ChatPanel()
             yield SearchBar()
         yield Footer(compact=True)
         yield CompletionMenu()
@@ -1423,6 +1431,21 @@ class PandasEdit(App):
             op = self.history.undo_stack[-1]
             yield SystemCommand(f"Undo {op.label}", "Undo the last cell operation",
                                 lambda: self._after_history("undone", *self.history.undo(self)))
+        chat = self.query_one(ChatPanel)
+        yield SystemCommand("Chat", "F6: ask a model about the notebook and its data", self.action_chat)
+        if chat.history:
+            yield SystemCommand("Chat: new conversation", "Forget the conversation so far", chat.clear)
+        yield SystemCommand("Chat: show what is sent", "The frames and cells a question carries now",
+                            lambda: self.run_worker(self._show_chat_context(), group="chat-context"))
+        connections, active = chat.offer()
+        for name in connections:
+            if name != active:
+                yield SystemCommand(f"Chat: connect to {name}", "Ask this connection the next questions",
+                                    lambda n=name: chat.use_connection(n))
+        for model in chat.models:
+            if model != chat.model:
+                yield SystemCommand(f"Chat model: {model}", "Use this model for the next questions",
+                                    lambda m=model: chat.use_model(m))
         state = "off" if CodeArea.line_numbers else "on"
         yield SystemCommand(f"Line numbers {state}", "Show or hide the line numbers of every cell",
                             self.action_toggle_line_numbers)
@@ -1565,6 +1588,7 @@ class PandasEdit(App):
     def show_panel(self, renderable: Any) -> None:
         self.query_one("#panel-body", Static).update(renderable)
         self.query_one("#panel").display = True
+        self.query_one(ChatPanel).display = False  # one side panel at a time
 
     def action_close_panel(self) -> None:
         panel = self.query_one("#panel")
@@ -1640,6 +1664,96 @@ class PandasEdit(App):
 
         self.show_panel(Text("asking the kernel …", style="dim"))
         self.run_worker(ask(), group="panel", exclusive=True)
+
+    # -- chat ----------------------------------------------------------------------------
+
+    last_area: CodeArea | None = None  # the cell edited last: what chat code replaces or goes below
+
+    def action_chat(self) -> None:
+        """F6: open the chat; from the chat, back to the code; from the code, back into the chat."""
+        chat = self.query_one(ChatPanel)
+        if chat.display and self.focused is not None and chat in self.focused.ancestors_with_self:
+            self.close_chat(keep_open=True)
+            return
+        self.query_one("#panel").display = False
+        chat.display = True
+        chat.focus_input()
+
+    def close_chat(self, keep_open: bool = False) -> None:
+        chat = self.query_one(ChatPanel)
+        chat.display = keep_open
+        area = self.last_area if self.last_area in [c.area for c in self.cells()] else self.cells()[0].area
+        area.focus()
+
+    async def _show_chat_context(self) -> None:
+        from . import llm
+
+        try:
+            cfg = self.query_one(ChatPanel).current()
+        except llm.LLMError:
+            cfg = None
+        ctx = await self.chat_context(cfg.context_tokens if cfg else 6000)
+        chat = self.query_one(ChatPanel)
+        if not chat.display:
+            self.action_chat()
+        chat.note(f"What a question carries now ({ctx.summary()}):\n\n{ctx.text}")
+
+    def _chat_cell(self) -> Cell:
+        cells = self.cells()
+        return next((c for c in cells if c.area is self.last_area), cells[-1])
+
+    async def chat_context(self, budget_tokens: int):
+        """What the model is told: every frame's census (if the kernel is free), the cells, the last error."""
+        from .chat import build_context
+
+        cell = self._chat_cell()
+        cells = self.cells()
+        schemas: list[dict] = []
+        if self.kernel.alive and not self.cell_running:
+            try:
+                schemas = await asyncio.to_thread(self.kernel.request, "schemas", sources=self.sources())
+            except (KernelError, KernelGone):
+                schemas = []
+        error = cell.outcome.get("error") if cell.outcome else None
+        return build_context(schemas, self.sources(), cells.index(cell), error, budget_tokens)
+
+    async def action_chat_insert(self, n: int) -> None:
+        """F7 (or the link under a reply): its code blocks become new cells below the cell edited last."""
+        blocks = self.query_one(ChatPanel).code_of(n)
+        if not blocks:
+            self.notify("No code in that reply")
+            return
+        after = self._chat_cell()
+        for code in blocks:
+            before = self.snapshot()
+            new = Cell(cellfile.CellSource(code))
+            await self._mount_cell(new, after=after)
+            self.record(InsertCell("insert cell from chat", before, cid=new.uid, after_cid=after.uid))
+            after = new
+        after.scroll_visible()
+        what = f"{len(blocks)} cells" if len(blocks) > 1 else "a cell"
+        self.notify(f"Inserted {what} below cell {self.cells().index(self._chat_cell()) + 1} · Ctrl+Z removes")
+
+    def action_chat_replace(self, n: int) -> None:
+        """Shift+F7: replace the cell edited last with the reply's code, after showing the change."""
+        blocks = self.query_one(ChatPanel).code_of(n)
+        if not blocks:
+            self.notify("No code in that reply")
+            return
+        cell = self._chat_cell()
+        old, new = cell.area.text, "\n\n".join(blocks)
+        number = self.cells().index(cell) + 1
+
+        def done(ok: bool | None) -> None:
+            if not ok or cell not in self.cells():
+                return
+            op = ReplaceTexts("replace cell from chat", self.snapshot())
+            self.set_cell_text(cell.uid, new)
+            op.changes.append((cell.uid, old, new))
+            self.record(op)
+            cell.scroll_visible()
+
+        self.push_screen(ReplaceDialog(old, new, f"Replace cell {number} with the suggestion?"), done)
 
 
 def main() -> None:

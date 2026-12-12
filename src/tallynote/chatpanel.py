@@ -1,0 +1,243 @@
+"""The chat panel (F6): a conversation with a model about the notebook and its data.
+
+The model is told the frames' census and the cells (`chat.build_context`); code in its
+replies goes into cells only when asked (F7 inserts, Shift+F7 replaces), never runs by
+itself. Requests run in a thread so the editor stays responsive; Esc stops a reply.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+from typing import Any
+
+from rich.markdown import Markdown
+from rich.text import Text
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Vertical, VerticalScroll
+from textual.widgets import Input, Static
+
+from . import llm
+from .chat import Context, code_blocks
+
+SETUP = """\
+Chat needs a connection to a model. Pick one in the command palette (Ctrl+P):
+{choices}
+
+or start with one every time, in {path}:
+
+  [llm]
+  use = "claude"
+
+claude needs pip install 'tallynote[claude]' and ANTHROPIC_API_KEY; huggingface needs
+HF_TOKEN. Your own connections (a LiteLLM proxy, a local server) go there too:
+
+  [llm.local]
+  url = "http://localhost:4000"
+"""
+
+REDRAW_EVERY = 0.1  # seconds between redraws of a reply being written
+
+
+class ChatPanel(Vertical):
+    DEFAULT_CSS = """
+    ChatPanel { width: 45%; border-left: tall $panel-lighten-1; padding: 0 1; display: none; }
+    ChatPanel > #chat-head { height: auto; color: $text-muted; }
+    ChatPanel > #chat-log { height: 1fr; }
+    ChatPanel .you { margin-top: 1; text-style: bold; }
+    ChatPanel .note { color: $text-muted; }
+    ChatPanel .error { color: $error; }
+    ChatPanel .reply { margin-top: 1; }
+    ChatPanel .actions { color: $accent; margin-bottom: 1; }
+    """
+    BINDINGS = [Binding("escape", "escape", "Stop / back", show=False)]
+
+    def __init__(self) -> None:
+        super().__init__(id="chat")
+        self.history: list[dict[str, str]] = []  # the conversation, without the system message
+        self.replies: list[str] = []  # finished replies, numbered for their insert/replace links
+        self.connection: str | None = None  # chosen in the palette; None: the settings' default
+        self.connections: list[str] = []  # the names on offer, for the command palette
+        self.model: str | None = None  # the model in use, once known
+        self.models: list[str] = []  # what the connection offers, for the command palette
+        self._stop = threading.Event()
+        self.answering = False
+
+    def compose(self) -> ComposeResult:
+        yield Static(Text("chat · F6 back to the code · Esc stops a reply or closes", style="dim"), id="chat-head")
+        yield VerticalScroll(id="chat-log")
+        yield Input(placeholder="Ask about the notebook · Enter sends", id="chat-input")
+
+    # -- the log -------------------------------------------------------------------------
+
+    @property
+    def log_view(self) -> VerticalScroll:
+        return self.query_one("#chat-log", VerticalScroll)
+
+    def add(self, renderable: Any, classes: str = "") -> Static:
+        w = Static(renderable, classes=classes)
+        self.log_view.mount(w)
+        self.log_view.scroll_end(animate=False)
+        return w
+
+    def note(self, text: str, error: bool = False) -> None:
+        self.add(Text(text), "error" if error else "note")
+
+    def clear(self) -> None:
+        self.history.clear()
+        self.replies.clear()
+        self.log_view.remove_children()
+
+    def settings(self) -> llm.Settings:
+        settings = llm.load_settings()
+        self.connections = list(settings.connections)
+        return settings
+
+    def current(self) -> llm.Connection | None:
+        """The connection questions go to now; raises LLMError when the settings are wrong."""
+        return self.settings().get(self.connection)
+
+    def offer(self) -> tuple[list[str], str | None]:
+        """For the command palette: the connections, and the name of the one in use."""
+        try:
+            cfg = self.current()
+        except llm.LLMError:
+            return self.connections, self.connection
+        return self.connections, cfg.name if cfg else None
+
+    def use_connection(self, name: str) -> None:
+        """Switch connection; the conversation carries over to the next question."""
+        self.connection = name
+        self.model = None
+        self.models = []
+        try:
+            cfg = self.current()
+        except llm.LLMError as e:
+            self.note(str(e), error=True)
+            return
+        self.set_head(cfg)
+        if self.history:
+            self.note(f"Now asking {name} ({cfg.where}); the conversation so far goes along.")
+
+    def use_model(self, model: str) -> None:
+        self.model = model
+        try:
+            self.set_head(self.current())
+        except llm.LLMError:
+            pass
+
+    def set_head(self, cfg: llm.Connection | None) -> None:
+        model = self.model or (cfg and (cfg.model or (cfg.models[0] if cfg.models else None))) or "model?"
+        where = f"{cfg.name}: {model} at {cfg.where}" if cfg else "no connection chosen"
+        self.query_one("#chat-head", Static).update(
+            Text(f"chat · {where} · F6 back to the code · Esc stops a reply or closes", style="dim"))
+
+    def focus_input(self) -> None:
+        self.query_one("#chat-input", Input).focus()
+
+    # -- sending ---------------------------------------------------------------------------
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        text = event.value.strip()
+        if not text:
+            return
+        if self.answering:
+            self.app.notify("A reply is still being written: Esc stops it")
+            return
+        event.input.value = ""
+        self.send(text)
+
+    def send(self, text: str) -> None:
+        try:
+            cfg = self.current()
+        except llm.LLMError as e:
+            self.note(str(e), error=True)
+            return
+        if cfg is None:
+            choices = "\n".join(f"  Chat: connect to {n}" for n in self.connections)
+            self.note(SETUP.format(choices=choices, path=llm.config_path()))
+            return
+        self.add(Text(text), "you")
+        self.history.append({"role": "user", "content": text})
+        self.answering = True
+        self._stop.clear()
+        self.run_worker(self._answer(cfg), group="chat", exclusive=True)
+
+    async def _answer(self, cfg: llm.Connection) -> None:
+        try:
+            ctx: Context = await self.app.chat_context(cfg.context_tokens)  # type: ignore[attr-defined]
+            if not self.models:  # for the command palette's model choice, and the default
+                try:
+                    self.models = await asyncio.to_thread(llm.list_models, cfg)
+                except llm.LLMError:
+                    if not cfg.model:
+                        raise
+            if self.model is None:  # the palette's choice stays; else the setting, else the first listed
+                self.model = cfg.model or (self.models[0] if self.models else None)
+                if self.model is None:
+                    raise llm.LLMError(f"{cfg.where} lists no models: set model in [llm.{cfg.name}]")
+            self.set_head(cfg)
+            self.note(f"sent: {ctx.summary()}")
+            messages = [{"role": "system", "content": ctx.text}, *self.history]
+            reply = self.add(Text("…", style="dim"), "reply")
+            text = await asyncio.to_thread(self._stream, cfg, self.model, messages, reply)
+        except llm.LLMError as e:
+            self.history.pop()  # unanswered: asking again should not send it twice
+            self.note(str(e), error=True)
+            return
+        finally:
+            self.answering = False
+        stopped = self._stop.is_set()
+        if not text:
+            self.history.pop()
+            if not stopped:
+                self.note("The model sent an empty reply.", error=True)
+            reply.update(Text("(stopped)" if stopped else "", style="dim"))
+            return
+        self.history.append({"role": "assistant", "content": text})
+        self.replies.append(text)
+        reply.update(Markdown(text + ("\n\n*(stopped)*" if stopped else "")))
+        n = len(self.replies) - 1
+        blocks = code_blocks(text)
+        if blocks:
+            cells = f"{len(blocks)} cells" if len(blocks) > 1 else "a cell"
+            self.add(f"[@click=app.chat_insert({n})]▸ insert as {cells} below[/] · "
+                     f"[@click=app.chat_replace({n})]▸ replace the cell[/]  [dim]F7 · ⇧F7[/]",
+                     "actions")
+        self.log_view.scroll_end(animate=False)
+
+    def _stream(self, cfg: llm.Connection, model: str, messages: list[dict], reply: Static) -> str:
+        """In a thread: collect the reply, redrawing it every so often."""
+        text = ""
+        shown = 0.0
+        for piece in llm.stream_chat(cfg, model, messages, cancelled=self._stop.is_set):
+            text += piece
+            now = time.monotonic()
+            if now - shown >= REDRAW_EVERY:
+                shown = now
+                self.app.call_from_thread(self._redraw, reply, text)
+        return text
+
+    def _redraw(self, reply: Static, text: str) -> None:
+        reply.update(Markdown(text))
+        self.log_view.scroll_end(animate=False)
+
+    # -- keys ----------------------------------------------------------------------------
+
+    def action_escape(self) -> None:
+        if self.answering:
+            self._stop.set()
+        else:
+            self.app.close_chat()  # type: ignore[attr-defined]
+
+    def code_of(self, n: int) -> list[str]:
+        """The code blocks of reply `n` (-1: the latest)."""
+        if not self.replies:
+            return []
+        try:
+            return code_blocks(self.replies[n])
+        except IndexError:
+            return []

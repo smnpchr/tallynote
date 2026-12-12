@@ -37,6 +37,11 @@ Issues = "https://github.com/smnpchr/tallynote/issues"
 [project.scripts]
 tallynote = "tallynote.app:main"
 
+[project.optional-dependencies]
+claude = [
+    "anthropic>=2.20.0",
+]
+
 [build-system]
 requires = ["uv_build>=0.11.26,<0.12.0"]
 build-backend = "uv_build"
