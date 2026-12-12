@@ -45,6 +45,20 @@ _ACCESSORS = {
 _INDEXERS = {"_LocIndexer": "loc", "_iLocIndexer": "iloc", "_AtIndexer": "at", "_iAtIndexer": "iat"}
 
 
+TRUSTED_MODULES = {"pandas", "numpy", "builtins", "datetime", "collections", "decimal"}
+
+
+def hooked(value: Any) -> bool:
+    """True if reading any attribute of `value`, even `__class__`, runs code outside the trusted modules."""
+    cls = type(value)
+    for hook in ("__getattribute__", "__getattr__"):
+        owner = next((c for c in cls.__mro__ if hook in vars(c)), None)
+        if owner is not None and isinstance(vars(owner)[hook], types.FunctionType):
+            if (owner.__module__ or "").split(".")[0] not in TRUSTED_MODULES:
+                return True
+    return False
+
+
 def describe(value: Any) -> dict[str, str]:
     """{name, detail, doc}: e.g. DataFrameGroupBy · by country · 12 groups · pandas.api.typing.DataFrameGroupBy.
 
@@ -56,6 +70,8 @@ def describe(value: Any) -> dict[str, str]:
         pd = None
     cls = type(value)
     name, detail = cls.__name__, ""
+    if hooked(value):  # the class says what it is; asking the object would run its code
+        return {"name": name, "detail": "", "doc": doc_name(cls)}
     try:
         if pd is not None:
             name, detail = _pandas_detail(value, pd, name)
@@ -63,8 +79,8 @@ def describe(value: Any) -> dict[str, str]:
             detail = f"{' × '.join(f'{n:,}' for n in value.shape)} · {value.dtype}"
     except Exception:  # noqa: BLE001 — a hint must never fail the request
         detail = ""
-    owner = getattr(value, "__self__", None)
-    if owner is not None and callable(value) and not isinstance(owner, (types.ModuleType, type)):
+    owner = value.__self__ if cls in (types.MethodType, types.BuiltinMethodType) else None
+    if owner is not None and not isinstance(owner, (types.ModuleType, type)) and not hooked(owner):
         doc = f"{doc_name(type(owner), owner)}.{getattr(value, '__name__', '')}"
         return {"name": "method", "detail": doc.removeprefix("pandas."), "doc": doc}
     return {"name": name, "detail": detail, "doc": doc_name(cls, value)}

@@ -395,5 +395,38 @@ def test_f1_explains_the_call_the_cursor_is_in(nb):
         assert app.focused.id == "panel"
         await pilot.press("escape")
         assert app.focused is area and not app.query_one("#panel").display
+        await pilot.press("f1", "f2")  # help, then the census in the same panel
+        assert await wait_for(pilot, lambda: "pandas.DataFrame.merge" not in panel_text(body))
+        await pilot.press("f1")  # asks for the help again, rather than scrolling the census
+        assert app.focused is area
+        assert await wait_for(pilot, lambda: "pandas.DataFrame.merge" in panel_text(body))
+
+    drive(nb, script)
+
+
+def test_inside_a_call_the_border_shows_its_parameters(nb):
+    from rich.text import Text
+
+    def border(area):
+        return Text.from_markup(str(area.border_subtitle)).plain
+
+    async def script(app, pilot):
+        await pilot.press("ctrl+j")
+        assert await wait_for(pilot, lambda: app.cells()[0].count == 1)
+        await pilot.press("ctrl+n", *"orders.merge(customers, ")
+        area = app.cells()[1].area
+        assert await wait_for(pilot, lambda: "how: Type of merge" in border(area))
+        await pilot.press(*"on=")  # the signature is known now: no waiting for the kernel
+        assert "on: Column or index" in border(area)
+        await pilot.press(*'"x")')  # out of the call: no parameter hint
+        assert await wait_for(pilot, lambda: "merge(" not in border(area))
+        await pilot.press("enter", *"orders.merge(")  # typed in one go: the hint must stay
+        assert await wait_for(pilot, lambda: "merge(" in border(area))
+        await pilot.pause(2 * app.HINT_DELAY + 0.2)  # past the timer that the typing armed
+        assert "merge(" in border(area)
+        other = app.cells()[2].area  # `joined = orders.merge(customers, on=…)`, not being edited
+        other.move_cursor((0, len("joined = orders.merge(customers, ")))  # as the find bar does to a match
+        await pilot.pause()
+        assert not other.border_subtitle
 
     drive(nb, script)

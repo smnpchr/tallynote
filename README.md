@@ -66,7 +66,12 @@ Where the data comes from, as shown in the list's header line:
   from those rows too.
 - **chains**: evaluated only if every call in them is a known side-effect-free
   pandas method (see `SAFE_METHODS` in `resolve.py`). `to_csv`, `apply`,
-  arbitrary functions and so on are never run by completion. Frames over 200k
+  arbitrary functions and so on are never run by completion. Nor is reading an
+  attribute that runs code outside pandas, numpy and the standard library: a
+  property, `cached_property`, `__getattr__` or `__getattribute__` of your own
+  classes or modules, or an accessor you registered on pandas' classes. Objects of
+  such classes are described by their class alone, and default values in signatures
+  are shown by type unless pandas, numpy or Python define them. Frames over 200k
   rows are cut to their head for this.
 
 ## What is this? Types at a glance
@@ -80,7 +85,17 @@ joined.groupby("country").█
                      DataFrameGroupBy · by country · 5 groups — pandas.api.typing.DataFrameGroupBy
 ```
 
-After a dot, it is the receiver's type: what the methods on offer belong to.
+Inside a call, the border shows the call's parameters instead, the current one
+underlined, with the first sentence of its description:
+
+```
+orders.merge(customers, how="left", on=█
+            merge(right, how='inner', on=None, left_on=None, right_on=None, …)  on: Column or index level names to join on
+```
+
+The current parameter follows the commas and `name=` as you type; the signature is
+asked for once per function, until the next cell runs. After a dot, it is the
+receiver's type: what the methods on offer belong to.
 On a method name it is the method's page (`pandas.Series.str.lower`). Each
 output carries the same line, e.g. `Series · 'amount' · float64 · 5 rows · index: country`.
 A GroupBy shows its group sizes instead of `<… object at 0x…>`.
@@ -164,7 +179,8 @@ fallback key.
 | `resolve.py` | frame expression → census: live / sniffed / safe evaluation |
 | `complete.py` | context + census → completion items; Jedi for plain code |
 | `why.py` | step decomposition and hints |
-| `help.py` | kernel side: F1, the signature and docstring of an expression |
+| `help.py` | kernel side: F1 help and the signatures for parameter hints |
+| `calltip.py` | parameter hints: the call and argument at the cursor, the line to show |
 | `indent.py` | indentation for Enter, Backspace, Tab and `else:`, from incomplete code |
 | `history.py` | undo/redo of cell operations, by stable cell id |
 | `search.py`, `searchbar.py` | matching and replacing across cells; the find bar |

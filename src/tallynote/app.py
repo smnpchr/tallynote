@@ -25,6 +25,7 @@ from textual.widgets.text_area import Selection
 from . import cells as cellfile
 from . import indent
 from .client import KernelClient, KernelError, find_python
+from .calltip import CallSite, call_sites, format_call
 from .context import expr_before, lex
 from .dialogs import FileNameDialog, QuitDialog
 from .history import (CellState, DeleteCell, History, InsertCell, JoinCells, Operation, SplitCell,
@@ -768,6 +769,7 @@ class PandasEdit(App):
         self.initial = cellfile.parse(text)
         self.saved_text = cellfile.serialize(self.initial)  # what is on disk, as we would write it
         self.history = History()  # cell operations; typing is undone per cell by the editors
+        self._signatures: dict[str, dict | None] = {}  # callee → signature (None: has none); until a run
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -825,8 +827,41 @@ class PandasEdit(App):
     _hint_timer: Any = None
 
     def on_text_area_selection_changed(self, event: TextArea.SelectionChanged) -> None:
-        if isinstance(event.text_area, CodeArea):
-            self.schedule_hint(event.text_area)
+        area = event.text_area
+        if not isinstance(area, CodeArea) or self.focused is not area:
+            return  # e.g. the find bar selecting a match in another cell: hints are for the cell being edited
+        if self._show_call_hint(area):
+            if self._hint_timer is not None:
+                self._hint_timer.stop()  # a hint asked for before the cursor got here would replace it
+        else:
+            self.schedule_hint(area)  # the kernel has to be asked: once the cursor rests
+
+    def forget_signatures(self) -> None:
+        """After a run or a restart names may be bound to other things; answers still on their way are stale."""
+        self._signatures = {}
+        self._signatures_gen += 1
+
+    _signatures_gen = 0
+
+    # parameter hints: inside a call, the border shows its signature instead of the type
+
+    def call_context(self, area: CodeArea) -> list[CallSite]:
+        before = area.text[:area.offset_of(area.cursor_location)]
+        if re.search(r"\.\w*$", before):
+            return []  # typing an attribute: what its receiver is helps more than the call
+        return call_sites(area.text, len(before))
+
+    def _show_call_hint(self, area: CodeArea) -> bool:
+        """Show the parameter hint from the known signatures; False if the kernel must be asked first,
+        or there is no call with a signature here."""
+        for site in self.call_context(area):
+            if site.callee not in self._signatures:
+                return False
+            sig = self._signatures[site.callee]
+            if sig is not None:  # the innermost call with a known signature
+                area.border_subtitle = format_call(sig, site.index, site.keyword, max(40, area.size.width - 4))
+                return True
+        return False
 
     def schedule_hint(self, area: CodeArea) -> None:
         """Ask for the hint once the cursor rests: moving through the code sends no requests."""
@@ -852,18 +887,31 @@ class PandasEdit(App):
         return [e for e in exprs if not e.isdigit()]
 
     def _update_hint(self, area: CodeArea) -> None:
-        if self.focused is not area:
+        if self.focused is not area or self._show_call_hint(area):
             return
         exprs = self.hint_exprs(area)
-        if not exprs:
+        unknown = [s.callee for s in self.call_context(area) if s.callee not in self._signatures]
+        if not exprs and not unknown:
             area.border_subtitle = ""
             return
         if not self.kernel.alive or self.cell_running or self.kernel.busy():
             return  # keep what is shown; asked again when the cursor moves
 
         async def ask() -> None:
+            text, cursor, gen = area.text, area.cursor_location, self._signatures_gen
             try:
-                r = await asyncio.to_thread(self.kernel.request, "inspect", exprs=exprs, sources=self.sources())
+                if unknown:
+                    sigs = await asyncio.to_thread(self.kernel.request, "signatures", exprs=unknown,
+                                                   sources=self.sources())
+                    if gen != self._signatures_gen:
+                        return  # a cell ran or the kernel restarted meanwhile: these may be stale
+                    self._signatures.update(zip(unknown, sigs))
+                if self.focused is not area or (area.text, area.cursor_location) != (text, cursor):
+                    return  # moved on meanwhile: that move scheduled its own hint
+                if self._show_call_hint(area):
+                    return
+                r = await asyncio.to_thread(self.kernel.request, "inspect", exprs=exprs,
+                                            sources=self.sources()) if exprs else None
             except (KernelError, KernelGone):
                 r = None
             if self.focused is area and self.hint_exprs(area) == exprs:
@@ -972,6 +1020,7 @@ class PandasEdit(App):
             if stray:
                 out["stdout"] = (out.get("stdout") or "") + stray
             cell.show(out, out["count"])
+            self.forget_signatures()
             if isinstance(self.focused, CodeArea):
                 self.schedule_hint(self.focused)  # what was sniffed may be live now
             return out["error"] is None
@@ -994,6 +1043,7 @@ class PandasEdit(App):
     async def _restart_kernel(self, announce: bool = True) -> None:
         async with self._kernel_lock:
             self.kernel_gen += 1
+            self.forget_signatures()
             try:
                 await asyncio.to_thread(self.kernel.restart)
             except Exception as e:  # noqa: BLE001
@@ -1347,7 +1397,6 @@ class PandasEdit(App):
             self._panel_return = area  # F1 again on the same thing: into the panel, to scroll it
             panel.focus()
             return
-        self._help_shown = exprs
         row, col = area.cursor_location
         self._ask_kernel_for_panel("help", render_help, exprs=exprs, text=area.text, line=row, column=col)
 
@@ -1376,6 +1425,7 @@ class PandasEdit(App):
         if not self.kernel.alive or self.cell_running:
             self.notify("The kernel is busy: a cell is running (F4 interrupts)" if self.kernel.alive else "No kernel")
             return
+        self._help_shown = args.get("exprs") if op == "help" else None  # F1 again scrolls only its own help
 
         async def ask() -> None:
             try:

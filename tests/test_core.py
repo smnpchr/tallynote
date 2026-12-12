@@ -241,3 +241,165 @@ def test_large_frames_rank_columns_from_a_sample(monkeypatch):
     assert c.columns["b"].group == "empty"
     assert c.columns["b"].describe() == "object · ≈100% null"
     assert c.stats("c").nulls == 90 and c.stats("c").min == 1.0
+
+
+def test_call_sites_find_the_argument_at_the_cursor():
+    from tallynote.calltip import call_sites, current_param
+
+    def site(code):
+        return [(s.callee, s.index, s.keyword) for s in call_sites(code, len(code))]
+
+    assert site("orders.merge(customers, ") == [("orders.merge", 1, None)]
+    assert site('orders.merge(customers, on="cu') == [("orders.merge", 1, "on")]
+    assert site("orders.merge(f(a, b), how=") == [("orders.merge", 1, "how")]  # commas inside f(…) do not count
+    assert site("orders.merge(f(a, ") == [("f", 1, None), ("orders.merge", 0, None)]
+    assert site('df.query("a, b", ') == [("df.query", 1, None)]  # nor do commas in strings
+    assert site("x = (a + b") == [] and site("if (a") == []
+    params = [{"name": "a", "kind": "positional", "default": None},
+              {"name": "args", "kind": "var_positional", "default": None},
+              {"name": "flag", "kind": "keyword_only", "default": "False"},
+              {"name": "kw", "kind": "var_keyword", "default": None}]
+    assert current_param(params, 0, None) == 0 and current_param(params, 3, None) == 1
+    assert current_param(params, 1, "flag") == 2 and current_param(params, 1, "other") == 3
+
+
+def test_the_parameter_hint_highlights_the_current_parameter_and_fits():
+    import pandas as pd
+
+    from tallynote.calltip import format_call
+    from tallynote.help import signatures
+    from tallynote.resolve import Resolver
+
+    ns = {"pd": pd, "df": pd.DataFrame({"a": [1]})}
+    merge, read_csv = signatures(["df.merge", "pd.read_csv"], Resolver(ns), ns)
+    assert merge["params"][2]["doc"] == "Column or index level names to join on"
+    t = format_call(merge, 1, "on", 90)
+    assert len(t.plain) <= 90 and "on=None" in t.plain and "on: Column or index" in t.plain
+    highlighted = [t.plain[s.start:s.end] for s in t.spans if "underline" in str(s.style)]
+    assert highlighted == ["on=None"]
+    t = format_call(read_csv, 1, "usecols", 70)  # 50 parameters: cut around the current one
+    assert len(t.plain) <= 70 and "usecols=None" in t.plain and t.plain.startswith("read_csv(…, ")
+
+
+def test_evaluation_never_runs_the_users_properties():
+    import functools
+
+    import pandas as pd
+
+    from tallynote.resolve import Resolver, Unsafe
+
+    ran = []
+
+    class Client:
+        def __init__(self):
+            self.name = "c"
+
+        @property
+        def token(self):
+            ran.append("property")
+
+        @functools.cached_property
+        def big(self):
+            ran.append("cached_property")
+
+    class Lazy:
+        def __getattr__(self, name):
+            ran.append("__getattr__")
+
+    class MyFrame(pd.DataFrame):
+        pass
+
+    r = Resolver({"client": Client(), "lazy": Lazy(), "mf": MyFrame({"a": [1]})})
+    for expr in ("client.token", "client.big", "lazy.anything"):
+        with pytest.raises(Unsafe):
+            r.evaluate(expr)
+    assert ran == []
+    assert r.evaluate("client.name") == "c"  # plain instance attributes are fine
+    assert r.evaluate("mf.shape") == (1, 1) and list(r.evaluate("mf.a")) == [1]  # pandas' own descriptors too
+
+
+def test_enter_after_a_comment_keeps_the_statements_indentation():
+    from tallynote.indent import newline_indent
+
+    assert newline_indent("    # a comment") == 4
+    assert newline_indent("      ") == 6  # a blank line keeps where the cursor is
+
+
+def test_no_user_code_runs_for_hints_help_or_signatures():
+    import types
+
+    from tallynote.display import describe
+    from tallynote.help import help_for, signatures
+    from tallynote.resolve import Resolver, Unsafe
+
+    ran = []
+
+    class Spy:  # every attribute read, even __class__, is this code
+        def __getattribute__(self, name):
+            ran.append("__getattribute__")
+
+    class Meta(type):
+        @property
+        def p(cls):
+            ran.append("metaclass property")
+
+    class K(metaclass=Meta):
+        pass
+
+    class Descriptor:
+        def __get__(self, obj, owner):
+            ran.append("descriptor")
+            return 1
+
+    class C:
+        conn = Descriptor()
+
+    class Config:
+        def __repr__(self):
+            ran.append("__repr__")
+            return "Config()"
+
+    def load(path, cfg=Config(), opts=(Config(),)):
+        """Load it."""
+
+    @pd.api.extensions.register_dataframe_accessor("geo_tn_test")
+    class Geo:
+        def __init__(self, df):
+            ran.append("accessor")
+
+    lazy = types.ModuleType("lazy_tn_test")
+    lazy.__getattr__ = lambda name: ran.append("module __getattr__")
+    ns = {"spy": Spy(), "K": K, "C": C, "c": C(), "lazy": lazy, "load": load,
+          "df": pd.DataFrame({"a": [1]})}
+    r = Resolver(ns)
+    try:
+        for expr in ("spy.x", "K.p", "C.conn", "c.conn", "df.geo_tn_test", "lazy.x"):
+            with pytest.raises(Unsafe):
+                r.evaluate(expr)
+        assert describe(ns["spy"])["name"] == "Spy"  # a plain name: described by its class
+        help_for(["spy"], r, ns, "", 0, 0)
+        help_for(["c.conn"], r, ns, "", 0, 0)
+        sig = signatures(["load"], r, ns)[0]
+        assert [p["default"] for p in sig["params"]] == [None, "<Config>", "<tuple>"]
+    finally:
+        del pd.DataFrame.geo_tn_test
+    assert ran == []
+    assert r.evaluate("df.shape") == (1, 1) and r.evaluate("df.a.astype(str).str") is not None
+
+
+def test_a_function_called_through_its_class_keeps_self():
+    from tallynote.calltip import current_param
+    from tallynote.help import signatures
+
+    ns = {"pd": pd, "df": pd.DataFrame({"a": [1]})}
+    unbound, bound = signatures(["pd.DataFrame.merge", "df.merge"], Resolver(ns), ns)
+    assert unbound["params"][current_param(unbound["params"], 1, None)]["name"] == "right"
+    assert bound["params"][current_param(bound["params"], 1, None)]["name"] == "how"
+
+
+def test_commas_in_comments_and_lambdas_are_not_arguments():
+    from tallynote.calltip import current_argument
+
+    assert current_argument("left,  # see (orders, later\n    right, ") == (2, None)
+    assert current_argument("xs, key=lambda a, b: a, ") == (2, None)
+    assert current_argument("xs, key=lambda a, b") == (1, "key")
