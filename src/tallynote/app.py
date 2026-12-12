@@ -163,7 +163,34 @@ class CodeArea(TextArea):
     BINDINGS = [
         Binding("ctrl+down", "step_down", "Output table, or next cell", show=False),
         Binding("ctrl+up", "step_up", "Previous output table, or previous cell", show=False),
+        # terminals send Ctrl+/ as Ctrl+_ unless they speak the kitty keyboard protocol
+        Binding("ctrl+slash,ctrl+underscore", "toggle_comment", "Comment / uncomment", show=False),
     ]
+
+    def action_toggle_comment(self) -> None:
+        """Ctrl+/ comments out the cursor's line or the selected lines, or uncomments them."""
+        if self.read_only:
+            return
+        start, end = self.selection
+        first, last = sorted((start[0], end[0]))
+        if last > first and max(start, end)[1] == 0:
+            last -= 1  # a selection that ends at a line's start does not include that line
+        old = [self.document[i] for i in range(first, last + 1)]
+        new = indent.toggle_comment(old)
+        if [line for line, _ in new] == old:
+            return
+        self.replace("\n".join(line for line, _ in new), (first, 0), (last, len(old[-1])))
+
+        def shift(loc: tuple[int, int]) -> tuple[int, int]:
+            row, col = loc
+            if not first <= row <= last:
+                return loc
+            line, at = new[row - first]
+            if col < at:
+                return loc
+            return row, max(at, col + len(line) - len(old[row - first]))
+
+        self.selection = Selection(shift(start), shift(end))
 
     def action_step_down(self) -> None:
         """Ctrl+↓ goes one stop down: into this cell's table if it scrolls, else to the next cell."""

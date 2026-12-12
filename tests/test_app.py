@@ -298,6 +298,25 @@ def test_tab_and_shift_tab_shift_the_selected_lines(tmp_path):
     drive(str(tmp_path / "nb.py"), script)
 
 
+def test_ctrl_slash_toggles_comments(tmp_path):
+    from textual.widgets.text_area import Selection
+
+    async def script(app, pilot):
+        area = app.cells()[0].area
+        area.text = "a = 1\n    b = 2\nc = 3"
+        area.selection = Selection((0, 2), (2, 0))  # ends at the start of line 2: lines 0 and 1
+        await pilot.press("ctrl+underscore")
+        assert area.text == "# a = 1\n#     b = 2\nc = 3"
+        assert area.selection == Selection((0, 4), (2, 0))
+        await pilot.press("ctrl+slash")
+        assert area.text == "a = 1\n    b = 2\nc = 3"
+        area.selection = Selection((2, 5), (2, 5))
+        await pilot.press("ctrl+slash")  # no selection: the cursor's line
+        assert area.text.endswith("\n# c = 3") and area.cursor_location == (2, 7)
+
+    drive(str(tmp_path / "nb.py"), script)
+
+
 def test_line_numbers_toggle_for_every_cell(nb):
     async def script(app, pilot):
         assert all(c.area.show_line_numbers for c in app.cells())

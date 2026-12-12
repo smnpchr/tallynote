@@ -114,6 +114,29 @@ def branch_indent(lines: list[str], row: int) -> int | None:
     return None
 
 
+def toggle_comment(lines: list[str]) -> list[tuple[str, int]]:
+    """Comment out `lines`, or uncomment them if every non-blank one is already a comment.
+
+    Returns each new line with the column where it changed. Comments go in at the block's
+    shallowest indent, so the block stays aligned; blank lines are left alone.
+    """
+    code = [line for line in lines if line.strip()]
+    if not code:
+        return [(line, 0) for line in lines]
+    if all(line.lstrip().startswith("#") for line in code):
+        out = []
+        for line in lines:
+            if not line.strip():
+                out.append((line, 0))
+                continue
+            at = leading(line)
+            width = 2 if line[at + 1:at + 2] == " " else 1
+            out.append((line[:at] + line[at + width:], at))
+        return out
+    at = min(leading(line) for line in code)
+    return [(line[:at] + "# " + line[at:] if line.strip() else line, at) for line in lines]
+
+
 def indent_lines(text: str, first: int, last: int, dedent: bool) -> str:
     """Indent or dedent lines `first`..`last` (inclusive) of `text` by one level."""
     lines = text.split("\n")

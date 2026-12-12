@@ -325,6 +325,17 @@ def test_enter_after_a_comment_keeps_the_statements_indentation():
     assert newline_indent("      ") == 6  # a blank line keeps where the cursor is
 
 
+def test_toggle_comment_aligns_at_the_shallowest_indent_and_reverses():
+    from tallynote.indent import toggle_comment
+
+    lines = ["if x:", "    y = 1", "", "    # note"]
+    commented = [line for line, _ in toggle_comment(lines)]
+    assert commented == ["# if x:", "#     y = 1", "", "#     # note"]
+    assert [line for line, _ in toggle_comment(commented)] == lines
+    assert [line for line, _ in toggle_comment(["  #a", "  # b"])] == ["  a", "  b"]  # all comments: uncomment
+    assert [line for line, _ in toggle_comment(["", "  "])] == ["", "  "]  # nothing to comment
+
+
 def test_no_user_code_runs_for_hints_help_or_signatures():
     import types
 

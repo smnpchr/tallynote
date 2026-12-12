@@ -145,6 +145,7 @@ The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
 | Enter | new line, indented: one level more after `:` or an open bracket, aligned inside brackets, one less after `return`, `pass`, … |
 | Tab, Shift+Tab | indent; with several lines selected, indent / dedent them |
 | Backspace in leading spaces | back to the previous indent level |
+| Ctrl+/ | comment out the line or the selected lines; again to uncomment |
 | Tab / Enter, Esc | accept, dismiss |
 | ↑ ↓ at a cell's edge, Alt+↑ ↓ | move between cells |
 | Ctrl+↓, Ctrl+↑ | one stop down: into the cell's output table when it has more rows than shown, else the next cell; and the same upwards: the previous cell's table, else its code |
