@@ -336,6 +336,20 @@ def test_toggle_comment_aligns_at_the_shallowest_indent_and_reverses():
     assert [line for line, _ in toggle_comment(["", "  "])] == ["", "  "]  # nothing to comment
 
 
+def test_visible_columns_fit_the_width_beside_the_index():
+    from tallynote.app import column_widths, visible_columns
+
+    d = {"index_names": [""], "columns": ["aaaa", "bb", "cccccc"], "rows": [["0", "1", "2", "3"]]}
+    widths = column_widths(d)
+    assert widths == {0: 1, 1: 4, 2: 2, 3: 6}
+    # index 1+3-1 = 3, then aaaa 7 → 10, bb 5 → 15, cccccc 9 → 24
+    assert visible_columns(d, widths, 0, None) == 3
+    assert visible_columns(d, widths, 0, 24) == 3
+    assert visible_columns(d, widths, 0, 23) == 2
+    assert visible_columns(d, widths, 1, 14) == 2  # from bb: 3 + 5 = 8, cccccc would make 17
+    assert visible_columns(d, widths, 2, 1) == 3  # at least one data column, however narrow
+
+
 def test_pairing_rules_for_brackets_and_quotes():
     from tallynote.pairs import Typed, empty_pair, typed
 

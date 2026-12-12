@@ -416,6 +416,37 @@ def test_a_long_output_table_scrolls_with_the_arrows(nb):
     drive(nb, script)
 
 
+def test_a_wide_output_table_scrolls_sideways(tmp_path):
+    from tallynote.app import Output
+
+    path = tmp_path / "nb.py"
+    path.write_text("# %%\nimport pandas as pd\n"
+                    "pd.DataFrame({f'column_{i:02}': [i * 1000.5, i] for i in range(30)})\n")
+
+    async def script(app, pilot):
+        cell = app.cells()[0]
+        cell.area.focus()
+        await pilot.press("ctrl+j")
+        assert await wait_for(pilot, lambda: cell.count is not None)
+        out = cell.output
+        await pilot.pause()
+        first, end, n = out.columns_shown()
+        assert (first, n) == (0, 30) and 1 < end < 30  # only what fits the width
+        assert out.scrollable and not out.rows_hidden
+        assert f"columns 1–{end} of 30" in panel_text(out)
+        await pilot.press("ctrl+down")
+        assert isinstance(app.focused, Output)
+        await pilot.press("right", "right")
+        assert out.col == 2 and "column_02" in panel_text(out) and "column_01" not in panel_text(out)
+        await pilot.press(*["right"] * 40)  # stops once the last column is in view
+        first, end, _ = out.columns_shown()
+        assert end == 30 and out.col == first
+        await pilot.press(*["left"] * 40)
+        assert out.col == 0
+
+    drive(str(path), script)
+
+
 def panel_text(static):
     from rich.console import Console
 

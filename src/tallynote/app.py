@@ -406,6 +406,8 @@ class Output(Static):
         Binding("pagedown", "move(15)", show=False),
         Binding("home", "jump(0)", show=False),
         Binding("end", "jump(-1)", show=False),
+        Binding("left", "columns(-1)", show=False),
+        Binding("right", "columns(1)", show=False),
         Binding("escape,ctrl+up", "leave", show=False),
         Binding("ctrl+down", "app.focus_cell(1)", show=False),
     ]
@@ -416,6 +418,7 @@ class Output(Static):
         self.prefix: list[Any] = []  # stdout, error: shown above the table
         self.frame: dict | None = None  # the window of the table shown now
         self.row = 0  # the cursor row, in the whole table
+        self.col = 0  # the first data column shown
         self.want: int | None = None  # the window start asked for
         self.widths: dict[int, int] = {}  # widest text seen per column: windows keep their layout
         self.notice = ""
@@ -425,14 +428,35 @@ class Output(Static):
         return self.parent  # type: ignore[return-value]
 
     @property
-    def scrollable(self) -> bool:
+    def table_width(self) -> int | None:
+        """The width the table may take, once the output has been laid out."""
+        return self.content_size.width or None
+
+    def columns_shown(self) -> tuple[int, int, int]:
+        """The data columns shown: first, end (exclusive), and how many there are."""
+        assert self.frame is not None
+        end = visible_columns(self.frame, column_widths(self.frame, self.widths), self.col, self.table_width)
+        return self.col, end, len(self.frame["columns"])
+
+    @property
+    def rows_hidden(self) -> bool:
         return self.frame is not None and self.frame["shape"][0] > len(self.frame["rows"])
+
+    @property
+    def columns_hidden(self) -> bool:
+        if self.frame is None:
+            return False
+        first, end, n = self.columns_shown()
+        return first > 0 or end < n
+
+    @property
+    def scrollable(self) -> bool:
+        return self.rows_hidden or self.columns_hidden
 
     def set(self, prefix: list[Any], display: dict | None) -> None:
         self.prefix = prefix
         self.frame = display if display is not None and display.get("type") == "frame" else None
-        self.row, self.want, self.widths, self.notice = 0, None, {}, ""
-        self.can_focus = self.scrollable
+        self.row, self.col, self.want, self.widths, self.notice = 0, 0, None, {}, ""
         self.display = bool(prefix or display)
         self.redraw(display)
 
@@ -440,24 +464,47 @@ class Output(Static):
         parts = list(self.prefix)
         if self.frame is not None:
             parts.append(render_display(self.frame, self.widths, self.row if self.has_focus else None,
-                                        self.position()))
+                                        self.position(), self.col, self.table_width))
         elif display is not None:
             parts.append(render_display(display))
+        self.can_focus = self.scrollable  # columns that fit depend on the width: asked again on resize
         self.update(Group(*parts) if parts else "")
+
+    def on_resize(self) -> None:
+        if self.frame is not None:
+            self.redraw()
 
     def position(self) -> Text | None:
         if not self.scrollable:
             return None
         assert self.frame is not None
         total = self.frame["shape"][0]
+        first, end, n = self.columns_shown()
+        cols = f"columns {first + 1}–{end} of {n}" if self.columns_hidden else ""
         if not self.has_focus:
-            return Text(f"{total:,} rows · Ctrl+↓ from the code scrolls them", style="dim")
+            what = " · ".join(x for x in (f"{total:,} rows" if self.rows_hidden else "", cols) if x)
+            return Text(f"{what} · Ctrl+↓ from the code scrolls them", style="dim")
         start = self.frame["start"]
-        t = Text(f"row {self.row + 1:,} of {total:,} · showing {start + 1:,}–{start + len(self.frame['rows']):,}"
-                 " · ↑↓ PgUp PgDn Home End · Ctrl+↑ code · Ctrl+↓ next cell", style="dim")
+        parts = [f"row {self.row + 1:,} of {total:,}"]
+        if self.rows_hidden:
+            parts.append(f"showing {start + 1:,}–{start + len(self.frame['rows']):,}")
+        if cols:
+            parts.append(cols)
+        keys = "↑↓ PgUp PgDn Home End" if self.rows_hidden else "↑↓"
+        if self.columns_hidden:
+            keys += " ←→"
+        t = Text(" · ".join(parts) + f" · {keys} · Ctrl+↑ code · Ctrl+↓ next cell", style="dim")
         if self.notice:
             t.append(f" · {self.notice}", style="yellow")
         return t
+
+    def action_columns(self, delta: int) -> None:
+        """←/→ shift the data columns shown by one; → stops once the last column is in view."""
+        first, end, n = self.columns_shown()
+        if delta > 0 and end >= n:
+            return
+        self.col = max(0, min(n - 1, first + delta))
+        self.redraw()
 
     def on_focus(self) -> None:
         self.redraw()
@@ -601,11 +648,12 @@ def format_hint(about: dict | None, style: str = "") -> Text | str:
 
 
 def render_display(d: dict, widths: dict[int, int] | None = None, row: int | None = None,
-                   position: Text | None = None) -> Any:
+                   position: Text | None = None, first_col: int = 0, width: int | None = None) -> Any:
     """A cell's value, as the kernel formatted it, with what kind of value it is.
 
     For a table: `widths` (updated here) keeps columns from jumping as windows change,
     `row` is the cursor row in the whole table, `position` a line on where the window is.
+    Of the data columns, those from `first_col` on that fit in `width` are shown, beside the index.
     """
     about = d.get("about")
     if d.get("type") != "frame":
@@ -617,20 +665,48 @@ def render_display(d: dict, widths: dict[int, int] | None = None, row: int | Non
     caption = format_hint(about, "dim") if about else Text(f"{rows:,} rows × {cols} columns", style="dim")
     if about and about["name"].endswith("GroupBy"):
         caption.append(" (showing group sizes)", style="dim italic")
-    widths = {} if widths is None else widths
-    headers = d["index_names"] + d["columns"]
-    for i, h in enumerate(headers):
-        widths[i] = max([widths.get(i, 0), len(h)] + [len(r[i]) for r in d["rows"]])
-    t = Table(show_edge=False, header_style="bold")
+    widths = column_widths(d, widths)
     n_index = len(d["index_names"])
-    for i, h in enumerate(headers):
+    end = visible_columns(d, widths, first_col, width)
+    shown = list(range(n_index)) + list(range(n_index + first_col, n_index + end))
+    headers = d["index_names"] + d["columns"]
+    t = Table(show_edge=False, header_style="bold")
+    for i in shown:
         numeric = i >= n_index and d["numeric"][i - n_index]
-        t.add_column(Text(h), style="dim" if i < n_index else "", min_width=widths[i],
+        t.add_column(Text(headers[i]), style="dim" if i < n_index else "", min_width=widths[i],
                      justify="right" if numeric else "left")
     start = d.get("start", 0)
     for i, r in enumerate(d["rows"]):
-        t.add_row(*[Text(x) for x in r], style="reverse" if row == start + i else None)
+        t.add_row(*[Text(r[j]) for j in shown], style="reverse" if row == start + i else None)
     return Group(t, caption, position) if position is not None else Group(t, caption)
+
+
+def column_widths(d: dict, widths: dict[int, int] | None = None) -> dict[int, int]:
+    """The widest text seen per column (index columns first), merged into `widths`."""
+    widths = {} if widths is None else widths
+    for i, h in enumerate(d["index_names"] + d["columns"]):
+        widths[i] = max([widths.get(i, 0), len(h)] + [len(r[i]) for r in d["rows"]])
+    return widths
+
+
+def visible_columns(d: dict, widths: dict[int, int], first: int, width: int | None) -> int:
+    """How far data columns from `first` on fit in `width` beside the index: the end, exclusive.
+
+    A column takes its text, a space either side and a rule between columns. At least one
+    data column is shown, however narrow the output.
+    """
+    n_index, n = len(d["index_names"]), len(d["columns"])
+    if width is None:
+        return n
+    used = sum(widths[i] + 3 for i in range(n_index)) - 1
+    end = first
+    while end < n:
+        w = widths[n_index + end] + 3
+        if end > first and used + w > width:
+            break
+        used += w
+        end += 1
+    return end
 
 
 # --- help, census and why panel -------------------------------------------------------

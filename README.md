@@ -149,8 +149,9 @@ The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
 | `(` `[` `{` `"` `'` | bring their closer along, unless something sticks to the cursor's right; typing the closer steps over it; Backspace in an empty pair deletes both; Enter between brackets puts the closer on its own line; over a selection, they wrap it |
 | Tab / Enter, Esc | accept, dismiss |
 | ↑ ↓ at a cell's edge, Alt+↑ ↓ | move between cells |
-| Ctrl+↓, Ctrl+↑ | one stop down: into the cell's output table when it has more rows than shown, else the next cell; and the same upwards: the previous cell's table, else its code |
+| Ctrl+↓, Ctrl+↑ | one stop down: into the cell's output table when it has more rows or columns than shown, else the next cell; and the same upwards: the previous cell's table, else its code |
 | in an output table: ↑ ↓, PgUp PgDn, Home End | move the row cursor (the window follows), first / last row |
+| in an output table: ← → | shift the columns shown by one, when the table is wider than the output; the index stays |
 | in an output table: Ctrl+↑ / Esc, Ctrl+↓ | back to the code, on to the next cell |
 | in the quit dialog: ← → ↑ ↓, Enter | choose a button, press it |
 | F1 | help: signature and docstring of what is under the cursor, or of the call it is in; F1 again scrolls the panel, Esc closes it |
@@ -203,8 +204,9 @@ fallback key.
 
 - No polars yet. The census only needs `isna`, `value_counts` and `min`/`max`,
   so polars support would be small.
-- Wide output tables are squeezed to fit the width, not scrolled sideways. Long
-  ones scroll: the kernel keeps each cell's last table and sends 15 rows at a time.
+- Output tables show 15 rows and the columns that fit the width, and scroll for the
+  rest: the kernel keeps each cell's last table and sends 15 rows at a time, each
+  with all its columns (a table with thousands of columns sends a lot per window).
 
 ## License
 
