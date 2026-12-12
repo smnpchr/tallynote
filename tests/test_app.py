@@ -271,10 +271,10 @@ def test_no_kernel_is_left_behind(nb):
 def test_indentation_follows_blocks_and_brackets(tmp_path):
     async def script(app, pilot):
         area = app.cells()[0].area
-        await pilot.press(*"if x:", "enter", *"y = f(", "enter")
-        assert area.text == "if x:\n    y = f(\n        "
-        await pilot.press(*"1)", "enter", *"else:")  # `:` moves the else under its if
-        assert area.text == "if x:\n    y = f(\n        1)\nelse:"
+        await pilot.press(*"if x:", "enter", *"y = f(", "enter")  # the ( brought its ), Enter splits them
+        assert area.text == "if x:\n    y = f(\n        \n    )"
+        await pilot.press("1", "down", "end", "enter", *"else:")  # `:` moves the else under its if
+        assert area.text == "if x:\n    y = f(\n        1\n    )\nelse:"
         await pilot.press("enter", *"return", "enter")
         assert area.text.endswith("else:\n    return\n")
         await pilot.press(*"      ", "backspace")  # back to the previous indent level
@@ -294,6 +294,31 @@ def test_tab_and_shift_tab_shift_the_selected_lines(tmp_path):
         assert area.text == "    a = 1\n    b = 2"
         await pilot.press("shift+tab", "shift+tab")
         assert area.text == "a = 1\nb = 2"
+
+    drive(str(tmp_path / "nb.py"), script)
+
+
+def test_brackets_and_quotes_close_themselves(tmp_path):
+    from textual.widgets.text_area import Selection
+
+    async def script(app, pilot):
+        area = app.cells()[0].area
+        await pilot.press(*'df[["a', "right", ",", "space", '"', "b")
+        assert area.text == 'df[["a", "b"]]' and area.cursor_location == (0, 11)
+        await pilot.press('"', "]", "]")  # the closers are already there: step over them
+        assert area.text == 'df[["a", "b"]]' and area.cursor_location == (0, 14)
+        area.text = "f(x)"
+        area.move_cursor((0, 2))
+        await pilot.press("(")  # something sticks to the right: no pair
+        assert area.text == "f((x)"
+        area.text = "g"
+        area.move_cursor((0, 1))
+        await pilot.press("(", "backspace")  # an empty pair goes in one backspace
+        assert area.text == "g" and area.cursor_location == (0, 1)
+        area.text = "x = name"
+        area.selection = Selection((0, 4), (0, 8))
+        await pilot.press('"')  # a selection is wrapped
+        assert area.text == 'x = "name"' and area.selection == Selection((0, 5), (0, 9))
 
     drive(str(tmp_path / "nb.py"), script)
 

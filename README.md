@@ -146,6 +146,7 @@ The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
 | Tab, Shift+Tab | indent; with several lines selected, indent / dedent them |
 | Backspace in leading spaces | back to the previous indent level |
 | Ctrl+# | comment out the line or the selected lines; again to uncomment |
+| `(` `[` `{` `"` `'` | bring their closer along, unless something sticks to the cursor's right; typing the closer steps over it; Backspace in an empty pair deletes both; Enter between brackets puts the closer on its own line; over a selection, they wrap it |
 | Tab / Enter, Esc | accept, dismiss |
 | ↑ ↓ at a cell's edge, Alt+↑ ↓ | move between cells |
 | Ctrl+↓, Ctrl+↑ | one stop down: into the cell's output table when it has more rows than shown, else the next cell; and the same upwards: the previous cell's table, else its code |
@@ -183,6 +184,7 @@ fallback key.
 | `help.py` | kernel side: F1 help and the signatures for parameter hints |
 | `calltip.py` | parameter hints: the call and argument at the cursor, the line to show |
 | `indent.py` | indentation for Enter, Backspace, Tab and `else:`, from incomplete code |
+| `pairs.py` | brackets and quotes that close themselves: when to pair, step over, delete or wrap |
 | `history.py` | undo/redo of cell operations, by stable cell id |
 | `search.py`, `searchbar.py` | matching and replacing across cells; the find bar |
 | `client.py` | editor side: picks the interpreter, starts the kernel, sends requests |

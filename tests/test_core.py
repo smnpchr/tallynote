@@ -336,6 +336,24 @@ def test_toggle_comment_aligns_at_the_shallowest_indent_and_reverses():
     assert [line for line, _ in toggle_comment(["", "  "])] == ["", "  "]  # nothing to comment
 
 
+def test_pairing_rules_for_brackets_and_quotes():
+    from tallynote.pairs import Typed, empty_pair, typed
+
+    assert typed("(", "x = f", "") == Typed("()", 1)
+    assert typed("(", "x = f", "y") is None  # something sticks to the right
+    assert typed(")", "f(a", ")") == Typed("", 0)  # step over
+    assert typed('"', "x = ", "") == Typed('""', 1)
+    assert typed('"', "x = f", "") == Typed('""', 1)  # f-string prefix
+    assert typed("'", "it", "") is None  # an apostrophe after a word
+    assert typed('"', 'x = "ab', '"') == Typed("", 0)  # the string's closing quote
+    assert typed("'", 'x = "it', '"') is None  # the other quote inside a string is just text
+    assert typed('"', 'x = ""', "") == Typed('""""', 1)  # the third quote opens a triple-quoted string
+    assert typed("(", "# see f", "") is None  # comments and strings stay as typed
+    assert typed("(", 'x = "(', '"') is None
+    assert empty_pair("f(", ")") and empty_pair('x = "', '"')
+    assert not empty_pair('x = "a"', '"b"')  # that quote closes a string, the next opens another
+
+
 def test_no_user_code_runs_for_hints_help_or_signatures():
     import types
 

@@ -23,7 +23,7 @@ from textual.widgets import Footer, Header, Static, TextArea
 from textual.widgets.text_area import Selection
 
 from . import cells as cellfile
-from . import indent
+from . import indent, pairs
 from .client import KernelClient, KernelError, find_python
 from .calltip import CallSite, call_sites, format_call
 from .context import expr_before, lex
@@ -279,6 +279,11 @@ class CodeArea(TextArea):
             event.stop()
             event.prevent_default()
             return
+        if not self.read_only and event.character and self._pair_key(event.character):
+            event.stop()
+            event.prevent_default()
+            self.call_after_refresh(self.app.update_completion, self, False)  # type: ignore[attr-defined]
+            return
         await super()._on_key(event)
         if event.character == ":":
             self._dedent_branch()
@@ -294,6 +299,12 @@ class CodeArea(TextArea):
             first, last = sorted((start, end))
             before = self.get_text_range((0, 0), first)
             line = self.document[last[0]]
+            if start == end and pairs.between_brackets(before, line[first[1]:]):
+                # f(|) → the arguments on a line of their own, the `)` back at the statement's indent
+                inner = indent.newline_indent(before)
+                self._replace_via_keyboard(f"\n{' ' * inner}\n{' ' * indent.leading(line)}", first, first)
+                self.move_cursor((first[0] + 1, inner))
+                return True
             after = len(line[last[1]:]) - len(line[last[1]:].lstrip(" "))  # spaces the new line would start with
             self._replace_via_keyboard("\n" + " " * indent.newline_indent(before), first, (last[0], last[1] + after))
             return True
@@ -310,6 +321,30 @@ class CodeArea(TextArea):
             return True
         return False
 
+    # -- brackets and quotes -----------------------------------------------------------
+
+    def _pair_key(self, char: str) -> bool:
+        """`(` brings its `)`, a quote its partner; typing the closer steps over it; a selection is wrapped."""
+        start, end = self.selection
+        if start != end:
+            first, last = sorted((start, end))
+            wrapped = pairs.wrap(char, self.get_text_range(first, last))
+            if wrapped is None:
+                return False
+            self._replace_via_keyboard(wrapped, first, last)
+            self.selection = Selection((first[0], first[1] + 1), (last[0], last[1] + 1))
+            return True
+        row, col = start
+        t = pairs.typed(char, self.get_text_range((0, 0), start), self.document[row][col:])
+        if t is None:
+            return False
+        if t.text:
+            self._replace_via_keyboard(t.text, start, start)
+            self.move_cursor((row, col + t.caret))
+        else:
+            self.move_cursor((row, col + 1))
+        return True
+
     def _dedent_branch(self) -> None:
         """Typing the `:` of `else:`, `elif …:`, `except …:` or `finally:` moves it under its `if`/`try`."""
         row, col = self.cursor_location
@@ -324,6 +359,9 @@ class CodeArea(TextArea):
     def action_delete_left(self) -> None:
         start, end = self.selection
         row, col = start
+        if start == end and col > 0 and pairs.empty_pair(self.get_text_range((0, 0), start), self.document[row][col:]):
+            self.delete((row, col - 1), (row, col + 1))  # ( | ) → both go
+            return
         if start == end and col > 0:
             width = indent.backspace_width(self.document[row][:col])
             if width > 1:
