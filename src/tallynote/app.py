@@ -163,12 +163,13 @@ class CodeArea(TextArea):
     BINDINGS = [
         Binding("ctrl+down", "step_down", "Output table, or next cell", show=False),
         Binding("ctrl+up", "step_up", "Previous output table, or previous cell", show=False),
-        # terminals send Ctrl+/ as Ctrl+_ unless they speak the kitty keyboard protocol
-        Binding("ctrl+slash,ctrl+underscore", "toggle_comment", "Comment / uncomment", show=False),
+        # Ctrl+/ is unreliable: terminals send it as Ctrl+_ (kitty keeps that for zooming out), or not
+        # at all where / needs Shift. Ctrl+# is what editors use for this on a German keyboard.
+        Binding("ctrl+number_sign", "toggle_comment", "Comment / uncomment", show=False),
     ]
 
     def action_toggle_comment(self) -> None:
-        """Ctrl+/ comments out the cursor's line or the selected lines, or uncomments them."""
+        """Ctrl+# comments out the cursor's line or the selected lines, or uncomments them."""
         if self.read_only:
             return
         start, end = self.selection
