@@ -1,0 +1,84 @@
+# tallynote settings: ~/.config/tallynote/config.toml ($XDG_CONFIG_HOME/tallynote/config.toml)
+#
+# `tallynote --init-config` writes this file. As written it changes nothing:
+# everything is commented out. Remove the `#` in front of what you want.
+#
+# Only the chat (F6) has settings so far.
+
+
+[llm]
+# The connection the chat starts with. Without one, the chat asks you to pick
+# one in the command palette (Ctrl+P → "Chat: connect to …") before anything is
+# sent. TALLYNOTE_LLM=<name> in the environment overrides this for a session.
+# use = "claude"
+
+# How much of the notebook and its data a question may carry, in tokens
+# (roughly; 4 characters a token). The frames come first, then the cells
+# nearest the one being edited. Default 6000.
+# context_tokens = 6000
+
+# Send, with each question, what the cell edited last showed when it last ran:
+# what it printed, and its value (a table's first 20 rows, values in full).
+# That is real data leaving your machine, so it is off by default. The command
+# palette turns it on or off for a session ("Chat: share cell output"). Set it
+# here for every connection, or in a connection's table for that one alone.
+# share_output = false
+
+# Claude only: how hard the model thinks before it answers. low (the default),
+# medium, high, xhigh or max. Higher is slower and costs more tokens.
+# effort = "low"
+
+
+# -- Built-in connections ---------------------------------------------------
+# These two exist without any settings. A table with their name changes them.
+
+# Claude, through the Anthropic API. Needs `pip install 'tallynote[claude]'`
+# and an API key from the Claude Console, in ANTHROPIC_API_KEY (or an
+# `ant auth login` sign-in), unless a key setting below says otherwise.
+# The command palette offers Sonnet 5.5 (the default), Haiku 5.5 and Opus 5.5.
+#
+# [llm.claude]
+# model = "claude-haiku-5-5"            # cheap and fast, good for trying things
+# effort = "medium"
+# key_file = "~/.config/tallynote/claude.key"
+
+# Hugging Face's OpenAI-compatible router. The key comes from HF_TOKEN, else
+# from the token file `huggingface-cli login` writes. Its calls need paid
+# Inference Providers credit beyond a small free allowance.
+#
+# [llm.huggingface]
+# model = "Qwen/Qwen3-Coder-30B-A3B-Instruct"   # default: Qwen/Qwen2.5-Coder-32B-Instruct
+
+
+# -- Connections of your own --------------------------------------------------
+# Any [llm.<name>] table that is not a built-in makes a new connection. Every
+# connection takes these settings:
+#
+#   provider        "openai" (any OpenAI-compatible URL; the default) or "anthropic"
+#   url             the endpoint; needed for "openai", optional for "anthropic" (a proxy)
+#   model           the model to start with; default: the first of `models`, else the
+#                   first the endpoint lists
+#   models          what the command palette offers; default: what the endpoint lists
+#   key_env         the name of an environment variable holding the key
+#   key_file        a file holding the key (~ and $VARS are expanded)
+#   key             the key itself; prefer key_env or key_file, so this file holds no secret
+#   effort          as above, for this connection
+#   context_tokens  as above, for this connection
+#   share_output    as above, for this connection
+#
+# The key is looked up in that order: key, then key_env, then key_file.
+
+# A LiteLLM proxy or a local server (Ollama, llama.cpp, vLLM, LM Studio):
+#
+# [llm.local]
+# url = "http://localhost:4000"
+# model = "qwen2.5-coder"
+# models = ["qwen2.5-coder", "llama3.3"]
+# share_output = true                   # the data stays on this machine
+
+# A hosted OpenAI-compatible service:
+#
+# [llm.work]
+# url = "https://llm.example.com/v1"
+# key_env = "WORK_LLM_KEY"
+# model = "some-model"

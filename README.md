@@ -146,7 +146,9 @@ in and need no settings:
 Ctrl+P → "Chat: connect to …" switches connection, and "Chat model: …" switches model,
 at any time; the conversation so far goes along to the next one. To start with one
 every time, and to add your own (a LiteLLM proxy, a local server, any
-OpenAI-compatible URL), use `~/.config/tallynote/config.toml`:
+OpenAI-compatible URL), use `~/.config/tallynote/config.toml`.
+`tallynote --init-config` writes it with every setting explained and commented
+out. In short:
 
 ```toml
 [llm]
@@ -177,14 +179,24 @@ called `env` and start with it. The older form, `url` and `model` right under
 
 Each question carries the census of every frame (columns, types, missing share,
 most frequent values or the range; no rows), the cells, nearest to the one being
-edited first, and that cell's last error, as far as `context_tokens` allows. The
+edited first, and that cell's last error, as far as `context_tokens` allows.
+"Chat: share cell output" in the command palette adds what that cell showed when it
+last ran: what it printed, and its value, a table's first 20 rows with every value in
+full. That sends real rows, so it is off until you turn it on, for the session there
+or for good with `share_output = true` under `[llm]` or a connection (on for a local
+model, say, and off for the others). The header says "output shared" while it is on. The
 line under the question says what was sent; "Chat: show what is sent" in the command
 palette shows all of it. Code in a reply goes into the notebook only when asked:
 F7 inserts its code blocks as new cells below the cell edited last, Shift+F7
 replaces that cell after showing the change; the links under the reply do the same
 for older replies. Nothing runs by itself, and Ctrl+Z takes an insert or a replace
 back. Esc stops a reply (once the next piece of it arrives) or leaves the chat. The
-command palette also starts a new conversation. The conversation lives only as long as the session.
+command palette also starts a new conversation.
+
+`samples/shop.py` is a notebook to try the chat on: orders as nested JSON, with
+lists of line items, tags and status events, and dicts for customer and shipping.
+Its last cell lists questions from easy to hard; `samples/shop_answers.py` holds
+reference answers, outside the notebook so the chat does not see them. The conversation lives only as long as the session.
 
 ## Undo
 

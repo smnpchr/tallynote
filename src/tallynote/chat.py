@@ -21,6 +21,9 @@ cells and the DataFrames that exist in its kernel are listed below.
 - pandas is imported as pd. Keep answers short; explain only what is not obvious."""
 
 
+OUTPUT_ROWS = 20  # rows of an output table that go to the model, when output is shared
+
+
 @dataclass
 class Context:
     text: str
@@ -28,6 +31,7 @@ class Context:
     frames_left_out: int
     cells: int  # how many cells were included
     cells_left_out: int
+    output: str = ""  # "", "shared", "cut" (shortened to the budget) or "none" (shared, but there is none)
 
     @property
     def tokens(self) -> int:
@@ -40,6 +44,10 @@ class Context:
             left.append(f"{self.frames_left_out} frames")
         if self.cells_left_out:
             left.append(f"{self.cells_left_out} cells")
+        if self.output == "shared":
+            parts.append("its output")
+        elif self.output == "cut":
+            parts.append("its output, shortened")
         s = " · ".join(parts) + f" · ≈{self.tokens:,} tokens"
         return s + (f" ({' and '.join(left)} left out: budget)" if left else "")
 
@@ -57,13 +65,40 @@ def describe_frame(census: dict) -> str:
     return "\n".join(lines)
 
 
+def output_text(outcome: dict | None, table: str | None = None) -> str:
+    """What a cell showed, as text: printed output, then its value.
+
+    `table`: the value's table in full, if the kernel still has it; else the shortened
+    window the cell displays is used."""
+    if not outcome:
+        return ""
+    parts = []
+    if outcome.get("stdout"):
+        parts.append(outcome["stdout"].rstrip())
+    d = outcome.get("display")
+    if d:
+        if d.get("about"):
+            parts.append(str(d["about"]))
+        if table:
+            parts.append(table)
+        elif d.get("type") == "text":
+            parts.append(d["text"])
+        elif d.get("type") == "frame":
+            head = [*d["index_names"], *d["columns"]]
+            parts.append("\n".join(" | ".join(r) for r in [head, *d["rows"][:OUTPUT_ROWS]]))
+        if d.get("type") == "frame" and d["shape"][0] > OUTPUT_ROWS:
+            parts.append(f"(first {OUTPUT_ROWS} of {d['shape'][0]:,} rows)")
+    return "\n".join(parts)
+
+
 def build_context(schemas: list[dict], cells: list[str], current: int | None, error: str | None,
-                  budget_tokens: int) -> Context:
+                  budget_tokens: int, output: str | None = None) -> Context:
     """The system message: instructions, frames, then cells, as far as the budget goes.
 
-    Frames come first: they are what the model cannot guess. Then the current cell and its
-    error, then the other cells, nearest to the current one first; they are listed in
-    notebook order.
+    Frames come first: they are what the model cannot guess. Then the current cell, its
+    error and, if `output` is given (shared), what it showed, at most half of what is left;
+    then the other cells, nearest to the current one first. Cells are listed in notebook
+    order.
     """
     budget = budget_tokens * CHARS_PER_TOKEN - len(INSTRUCTIONS)
     frames = []
@@ -79,6 +114,16 @@ def build_context(schemas: list[dict], cells: list[str], current: int | None, er
     chosen: set[int] = set()
     err = f"\nIts last run failed:\n{error.strip()}" if error and current is not None else ""
     budget -= len(err)
+    shared = ""
+    if output is not None and current is not None:
+        shared = "none"
+        if output.strip():
+            room = max(budget // 2, 400)
+            shared = "shared"
+            if len(output) > room:
+                output, shared = output[:room] + "\n… (shortened)", "cut"
+            err += f"\nWhat it showed when it last ran:\n{output.rstrip()}"
+            budget -= len(output) + 40
     for i in order:
         size = len(cells[i]) + 30
         if size > budget and chosen:
@@ -97,7 +142,7 @@ def build_context(schemas: list[dict], cells: list[str], current: int | None, er
     if listed:
         parts.append("## Notebook cells\n\n" + "\n\n".join(listed))
     return Context("\n\n".join(parts), len(frames), len(schemas) - len(frames), len(chosen),
-                   len(cells) - len(chosen))
+                   len(cells) - len(chosen), shared)
 
 
 _FENCE = re.compile(r"```[ \t]*(\w*)[^\n]*\n(.*?)```", re.DOTALL)

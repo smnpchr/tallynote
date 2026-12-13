@@ -59,6 +59,7 @@ class ChatPanel(Vertical):
         self.history: list[dict[str, str]] = []  # the conversation, without the system message
         self.replies: list[str] = []  # finished replies, numbered for their insert/replace links
         self.connection: str | None = None  # chosen in the palette; None: the settings' default
+        self.share_output: bool | None = None  # chosen in the palette; None: the connection's setting
         self.connections: list[str] = []  # the names on offer, for the command palette
         self.model: str | None = None  # the model in use, once known
         self.models: list[str] = []  # what the connection offers, for the command palette
@@ -121,6 +122,26 @@ class ChatPanel(Vertical):
         if self.history:
             self.note(f"Now asking {name} ({cfg.where}); the conversation so far goes along.")
 
+    def sharing(self, cfg: llm.Connection | None) -> bool:
+        """Whether questions carry the output of the cell edited last. `cfg` None: the current one."""
+        if self.share_output is not None:
+            return self.share_output
+        if cfg is None:
+            try:
+                cfg = self.current()
+            except llm.LLMError:
+                return False
+        return bool(cfg and cfg.share_output)
+
+    def share(self, on: bool) -> None:
+        self.share_output = on
+        self.note("Questions now also carry what the cell edited last showed (up to "
+                  "20 rows of a table)." if on else "Questions no longer carry cell output.")
+        try:
+            self.set_head(self.current())
+        except llm.LLMError:
+            pass
+
     def use_model(self, model: str) -> None:
         self.model = model
         try:
@@ -131,6 +152,8 @@ class ChatPanel(Vertical):
     def set_head(self, cfg: llm.Connection | None) -> None:
         model = self.model or (cfg and (cfg.model or (cfg.models[0] if cfg.models else None))) or "model?"
         where = f"{cfg.name}: {model} at {cfg.where}" if cfg else "no connection chosen"
+        if self.sharing(cfg):
+            where += " · output shared"
         self.query_one("#chat-head", Static).update(
             Text(f"chat · {where} · F6 back to the code · Esc stops a reply or closes", style="dim"))
 
@@ -168,7 +191,8 @@ class ChatPanel(Vertical):
 
     async def _answer(self, cfg: llm.Connection) -> None:
         try:
-            ctx: Context = await self.app.chat_context(cfg.context_tokens)  # type: ignore[attr-defined]
+            ctx: Context = await self.app.chat_context(  # type: ignore[attr-defined]
+                cfg.context_tokens, self.sharing(cfg))
             if not self.models:  # for the command palette's model choice, and the default
                 try:
                     self.models = await asyncio.to_thread(llm.list_models, cfg)

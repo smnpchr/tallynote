@@ -185,6 +185,17 @@ class Service:
         df = self.shown.get(key)
         return None if df is None else frame_window(df, start, count)
 
+    def shown_text(self, key: Any, rows: int) -> str | None:
+        """The first `rows` rows of a cell's output table as plain text, values in full: for the chat."""
+        df = self.shown.get(key)
+        if df is None:
+            return None
+        import pandas as pd
+
+        with pd.option_context("display.max_colwidth", 400, "display.width", 100_000,
+                               "display.max_columns", 200):
+            return df.head(rows).to_string()
+
     def why(self, expr: str, sources: list[str]) -> dict[str, Any]:
         if self.resolver is None:
             return {"error": f"pandas is not available in this kernel: {self.pandas_error}"}
@@ -222,6 +233,7 @@ def main(proto_in: BinaryIO, proto_out: BinaryIO) -> None:
         "why": service.why,
         "inspect": service.inspect,
         "rows": service.rows,
+        "shown_text": service.shown_text,
         "help": service.help,
         "signatures": service.signatures,
         "schemas": service.schemas,

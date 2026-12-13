@@ -21,7 +21,8 @@ More, or changes to those, go in `~/.config/tallynote/config.toml`:
 
 A connection takes `provider` ("openai", the default, or "anthropic"), `url`, `model`,
 `models` (what the command palette offers; default: what the endpoint lists), `effort`
-(Claude: low, medium, high, xhigh or max), `context_tokens`, and its key as `key_env`
+(Claude: low, medium, high, xhigh or max), `context_tokens`, `share_output` (send the
+output of the cell edited last; off by default), and its key as `key_env`
 (the name of an environment variable), `key_file` (a file holding it) or `key`.
 The command palette switches connections and models; the conversation carries over.
 TALLYNOTE_LLM_URL, _PROVIDER, _MODEL and _KEY make one more connection, `env`.
@@ -48,7 +49,9 @@ CLAUDE_FALLBACK_MODELS = {"claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5
 CLAUDE_MAX_TOKENS = 64000
 
 PROVIDERS = ("openai", "anthropic")
-FIELDS = {"provider", "url", "model", "models", "key", "key_env", "key_file", "effort", "context_tokens"}
+# Settings that may stand right under [llm], for every connection, or in a connection's table.
+SHARED = ("effort", "context_tokens", "share_output")
+FIELDS = {"provider", "url", "model", "models", "key", "key_env", "key_file", *SHARED}
 
 
 def config_path() -> str:
@@ -58,6 +61,24 @@ def config_path() -> str:
 
 class LLMError(Exception):
     pass
+
+
+def config_template() -> str:
+    """The commented settings file that `tallynote --init-config` writes."""
+    from importlib.resources import files
+
+    return files("tallynote").joinpath("config.example.toml").read_text(encoding="utf-8")
+
+
+def init_config(path: str | None = None) -> str:
+    """Write the template to the settings file, never over one that exists; its path."""
+    path = path or config_path()
+    if os.path.exists(path):
+        raise LLMError(f"{path} exists already; left as it is")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "x", encoding="utf-8") as f:
+        f.write(config_template())
+    return path
 
 
 @dataclass
@@ -72,6 +93,7 @@ class Connection:
     key_value: str | None = None  # `key = ...` in the settings
     effort: str = "low"  # Claude only
     context_tokens: int = 6000
+    share_output: bool = False  # send the output of the cell edited last: real rows, so opt-in
 
     @property
     def where(self) -> str:
@@ -132,15 +154,21 @@ class Settings:
         return self.connections[name]
 
 
+def _typed(where: str, values: dict) -> dict:
+    values = dict(values)
+    if "context_tokens" in values:
+        values["context_tokens"] = int(values["context_tokens"])
+    if "share_output" in values and not isinstance(values["share_output"], bool):
+        raise LLMError(f"{where}: share_output is true or false")
+    return values
+
+
 def _connection(name: str, table: dict, base: Connection | None, shared: dict) -> Connection:
     unknown = set(table) - FIELDS
     if unknown:
         raise LLMError(f"[llm.{name}]: unknown setting {', '.join(sorted(unknown))}")
-    conn = base or Connection(name, effort=shared.get("effort", "low"),
-                              context_tokens=int(shared.get("context_tokens", 6000)))
-    values = {("key_value" if k == "key" else k): v for k, v in table.items()}
-    if "context_tokens" in values:
-        values["context_tokens"] = int(values["context_tokens"])
+    conn = base or Connection(name, **shared)
+    values = _typed(f"[llm.{name}]", {("key_value" if k == "key" else k): v for k, v in table.items()})
     if "provider" in values:
         values["provider"] = {"claude": "anthropic"}.get(str(values["provider"]).lower(),
                                                          str(values["provider"]).lower())
@@ -164,13 +192,10 @@ def load_settings(path: str | None = None) -> Settings:
                 data = tomllib.load(f).get("llm", {})
         except (OSError, tomllib.TOMLDecodeError) as e:
             raise LLMError(f"{path}: {e}") from e
-    shared = {k: v for k, v in data.items() if k in ("effort", "context_tokens")}
-    conns = {}
-    for name, conn in builtin_connections().items():
-        conns[name] = replace(conn, effort=shared.get("effort", conn.effort),
-                              context_tokens=int(shared.get("context_tokens", conn.context_tokens)))
+    shared = _typed("[llm]", {k: v for k, v in data.items() if k in SHARED})
+    conns = {name: replace(conn, **shared) for name, conn in builtin_connections().items()}
     default = data.get("use")
-    flat = {k: v for k, v in data.items() if k in FIELDS - {"effort", "context_tokens"}}
+    flat = {k: v for k, v in data.items() if k in FIELDS - set(SHARED)}
     if flat:  # the older, single-connection form: url, model, key right under [llm]
         conns["default"] = _connection("default", flat, None, shared)
         default = default or "default"

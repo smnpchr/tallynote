@@ -1437,6 +1437,12 @@ class PandasEdit(App):
             yield SystemCommand("Chat: new conversation", "Forget the conversation so far", chat.clear)
         yield SystemCommand("Chat: show what is sent", "The frames and cells a question carries now",
                             lambda: self.run_worker(self._show_chat_context(), group="chat-context"))
+        if chat.sharing(None):
+            yield SystemCommand("Chat: stop sharing cell output", "Questions carry no rows again",
+                                lambda: chat.share(False))
+        else:
+            yield SystemCommand("Chat: share cell output", "Questions also carry what the cell edited "
+                                "last showed: real rows go to the model", lambda: chat.share(True))
         connections, active = chat.offer()
         for name in connections:
             if name != active:
@@ -1688,12 +1694,12 @@ class PandasEdit(App):
     async def _show_chat_context(self) -> None:
         from . import llm
 
+        chat = self.query_one(ChatPanel)
         try:
-            cfg = self.query_one(ChatPanel).current()
+            cfg = chat.current()
         except llm.LLMError:
             cfg = None
-        ctx = await self.chat_context(cfg.context_tokens if cfg else 6000)
-        chat = self.query_one(ChatPanel)
+        ctx = await self.chat_context(cfg.context_tokens if cfg else 6000, chat.sharing(cfg))
         if not chat.display:
             self.action_chat()
         chat.note(f"What a question carries now ({ctx.summary()}):\n\n{ctx.text}")
@@ -1702,9 +1708,10 @@ class PandasEdit(App):
         cells = self.cells()
         return next((c for c in cells if c.area is self.last_area), cells[-1])
 
-    async def chat_context(self, budget_tokens: int):
-        """What the model is told: every frame's census (if the kernel is free), the cells, the last error."""
-        from .chat import build_context
+    async def chat_context(self, budget_tokens: int, share_output: bool = False):
+        """What the model is told: every frame's census (if the kernel is free), the cells, the
+        last error, and, if shared, what the cell edited last showed."""
+        from .chat import OUTPUT_ROWS, build_context, output_text
 
         cell = self._chat_cell()
         cells = self.cells()
@@ -1715,7 +1722,18 @@ class PandasEdit(App):
             except (KernelError, KernelGone):
                 schemas = []
         error = cell.outcome.get("error") if cell.outcome else None
-        return build_context(schemas, self.sources(), cells.index(cell), error, budget_tokens)
+        output = None
+        if share_output:
+            table = None
+            display = (cell.outcome or {}).get("display") or {}
+            if display.get("type") == "frame" and self.kernel.alive and not self.cell_running:
+                try:  # the table with its values in full, not as the cell shortens them
+                    table = await asyncio.to_thread(self.kernel.request, "shown_text", key=cell.uid,
+                                                    rows=OUTPUT_ROWS)
+                except (KernelError, KernelGone):
+                    table = None
+            output = output_text(cell.outcome, table)
+        return build_context(schemas, self.sources(), cells.index(cell), error, budget_tokens, output)
 
     async def action_chat_insert(self, n: int) -> None:
         """F7 (or the link under a reply): its code blocks become new cells below the cell edited last."""
@@ -1764,7 +1782,17 @@ def main() -> None:
     p.add_argument("--python", help="interpreter or venv for the kernel "
                    "(default: $VIRTUAL_ENV, else the nearest .venv above the notebook, else this Python)")
     p.add_argument("--keys", action="store_true", help="show the keys this terminal reports, then exit")
+    p.add_argument("--init-config", action="store_true",
+                   help="write a commented settings file to ~/.config/tallynote/config.toml, then exit")
     args = p.parse_args()
+    if args.init_config:
+        from . import llm
+
+        try:
+            print(f"wrote {llm.init_config()}: everything in it is commented out, edit what you need")
+        except (llm.LLMError, OSError) as e:
+            raise SystemExit(f"tallynote: {e}")
+        return
     if args.keys:
         KeyProbe().run()
         return

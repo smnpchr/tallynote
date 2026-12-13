@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from tallynote import llm
-from tallynote.chat import build_context, code_blocks, describe_frame
+from tallynote.chat import build_context, code_blocks, describe_frame, output_text
 
 REPLY = "Filter it like this:\n\n```python\nbig = orders[orders.amount > 100]\n```\n\nThat keeps large orders."
 
@@ -204,11 +204,47 @@ def test_the_older_single_connection_form_and_the_environment(clean_env, monkeyp
     assert (cfg.name, cfg.url, cfg.key) == ("env", "http://env:4000", "sk-1")  # the environment wins
 
 
+def test_the_settings_template_changes_nothing_and_is_never_written_twice(clean_env, tmp_path):
+    path = tmp_path / "config" / "tallynote" / "config.toml"
+    assert llm.init_config(str(path)) == str(path)
+    settings = llm.load_settings(str(path))
+    assert list(settings.connections) == ["claude", "huggingface"] and settings.get() is None
+    path.write_text("mine")
+    with pytest.raises(llm.LLMError, match="exists already"):
+        llm.init_config(str(path))
+    assert path.read_text() == "mine"
+
+
+def test_every_example_in_the_template_is_a_valid_setting(clean_env, tmp_path):
+    """Uncomment every `# key = value` line under its table: the settings must all load."""
+    import re
+
+    lines = []
+    for line in llm.config_template().splitlines():
+        m = re.match(r"# (\[llm\.\w+\]|\w+ = .*)$", line)
+        lines.append(m.group(1) if m else line)
+    path = tmp_path / "config.toml"
+    path.write_text("\n".join(lines))
+    settings = llm.load_settings(str(path))
+    assert {"claude", "huggingface", "local", "work"} <= set(settings.connections)
+    assert settings.get().name == "claude" and settings.get("claude").model == "claude-haiku-5-5"
+
+
+def test_sharing_output_is_off_unless_a_setting_turns_it_on(clean_env, tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[llm]\nshare_output = true\n\n[llm.local]\nurl = "u"\n\n[llm.claude]\nshare_output = false\n')
+    settings = llm.load_settings(str(path))
+    assert settings.get("local").share_output and settings.get("huggingface").share_output
+    assert not settings.get("claude").share_output  # a connection's own setting wins
+    assert not llm.load_settings(str(tmp_path / "none.toml")).get("claude").share_output
+
+
 def test_bad_settings_say_what_is_wrong(clean_env, tmp_path):
     path = tmp_path / "config.toml"
     for text, message in [('[llm.x]\nprovider = "gemini"\nurl = "u"\n', "unknown provider"),
                           ('[llm.x]\nmodel = "m"\n', "needs a url"),
-                          ('[llm.x]\nurl = "u"\ntoken = "t"\n', "unknown setting token")]:
+                          ('[llm.x]\nurl = "u"\ntoken = "t"\n', "unknown setting token"),
+                          ('[llm]\nshare_output = "yes"\n', "true or false")]:
         path.write_text(text)
         with pytest.raises(llm.LLMError, match=message):
             llm.load_settings(str(path))
@@ -283,6 +319,32 @@ def test_context_puts_frames_first_and_keeps_to_the_budget():
     assert ctx.tokens <= 500 and "left out: budget" in ctx.summary()
     empty = build_context([], ["x = 1"], current=0, error=None, budget_tokens=500)
     assert "None yet" in empty.text and empty.cells == 1
+
+
+FRAME_SHOWN = {"type": "frame", "shape": [40, 2], "index_names": [""], "columns": ["sku", "items"],
+               "rows": [["0", "A", "[{'sku': 'SKU-1…"]], "start": 0, "about": "DataFrame 40 × 2"}
+
+
+def test_output_is_what_the_cell_printed_and_showed():
+    assert output_text(None) == ""
+    out = output_text({"stdout": "hello\n", "display": {"type": "text", "text": "42", "about": "int"}})
+    assert out == "hello\nint\n42"
+    shortened = output_text({"display": FRAME_SHOWN})  # the kernel no longer has the table
+    assert "index | sku | items" not in shortened and " | sku | items" in shortened
+    assert "(first 20 of 40 rows)" in shortened
+    full = output_text({"display": FRAME_SHOWN}, table="  sku  items\n0 A  [{'sku': 'SKU-101', 'qty': 2}]")
+    assert "'qty': 2" in full and "SKU-1…" not in full
+
+
+def test_shared_output_follows_the_cell_and_keeps_to_the_budget():
+    cells = ["a = 1", "a + 1", "b = 2"]
+    ctx = build_context([], cells, 1, None, 2000, output="2")
+    assert "# %% cell 2 (the cell being edited)\na + 1\nWhat it showed when it last ran:\n2" in ctx.text
+    assert ctx.output == "shared" and "its output" in ctx.summary()
+    ctx = build_context([], cells, 1, None, 600, output="x" * 5000)
+    assert ctx.output == "cut" and "(shortened)" in ctx.text and len(ctx.text) < 600 * 4
+    assert build_context([], cells, 1, None, 2000).output == ""  # not shared: nothing about it
+    assert "What it showed" not in build_context([], cells, 1, None, 2000, output="").text
 
 
 def test_only_python_code_blocks_are_taken():
@@ -396,5 +458,45 @@ key = "sk-ant-test"
             assert chat.model == "claude-sonnet-5-5"
             sent = FakeClaude.requests[-1]["body"]["messages"]
             assert [m["content"] for m in sent] == ["first", REPLY, "second"]
+
+    asyncio.run(run())
+
+
+def test_sharing_a_cells_output_sends_its_rows_in_full(server, tmp_path):
+    from tallynote.app import PandasEdit
+    from tallynote.chatpanel import ChatPanel
+
+    path = tmp_path / "nb.py"
+    path.write_text("# %%\nimport pandas as pd\n"
+                    "orders = pd.DataFrame({'items': [[{'sku': 'SKU-101', 'qty': 2, 'discount': 0.1}]]})\n"
+                    "orders\n")
+
+    async def run():
+        app = PandasEdit(str(path))
+        async with app.run_test(size=(140, 40)) as pilot:
+            cell = app.cells()[0]
+            cell.area.focus()
+            await pilot.press("ctrl+j")
+            for _ in range(200):
+                if cell.count is not None:
+                    break
+                await pilot.pause(0.05)
+            await pilot.press("f6")
+            chat = app.query_one(ChatPanel)
+            await pilot.press(*"what keys?", "enter")
+            for _ in range(200):
+                if chat.replies:
+                    break
+                await pilot.pause(0.05)
+            system = FakeModel.requests[-1]["body"]["messages"][0]["content"]
+            assert "What it showed" not in system  # off until asked for
+            chat.share(True)
+            await pilot.press(*"and now?", "enter")
+            for _ in range(200):
+                if len(chat.replies) == 2:
+                    break
+                await pilot.pause(0.05)
+            system = FakeModel.requests[-1]["body"]["messages"][0]["content"]
+            assert "What it showed when it last ran" in system and "'discount': 0.1" in system
 
     asyncio.run(run())
