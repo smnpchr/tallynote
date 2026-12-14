@@ -34,6 +34,12 @@ class FakeModel(BaseHTTPRequestHandler):
         if self.path not in ("/v1/chat/completions", "/chat/completions"):
             self.send_error(404)
             return
+        if body["model"] == "fails-midway":  # an error sent as an event of the stream
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"error": {"message": "model overloaded"}}\n\n')
+            return
         if body["model"] == "missing":
             self.send_response(400)
             self.send_header("Content-Type", "application/json")
@@ -302,9 +308,28 @@ def test_openai_package_errors_say_what_went_wrong(server, monkeypatch):
     with pytest.raises(llm.LLMError, match="no such model"):
         list(llm.stream_chat(cfg, "missing", [{"role": "user", "content": "hi"}]))
     assert FakeModel.requests[-1]["auth"] == "Bearer none"  # a key of OpenAI's own is not sent here
+    with pytest.raises(llm.LLMError, match="model overloaded"):
+        list(llm.stream_chat(cfg, "fails-midway", [{"role": "user", "content": "hi"}]))
     gone = llm.Connection("t", provider="openai-sdk", url="http://127.0.0.1:9")
     with pytest.raises(llm.LLMError, match="cannot reach http://127.0.0.1:9"):
         llm.list_models(gone)
+
+
+def test_a_host_that_does_not_answer_is_reported_soon(monkeypatch):
+    pytest.importorskip("openai")
+    import socket
+    import time
+
+    silent = socket.socket()  # accepts the connection, never says a word
+    silent.bind(("127.0.0.1", 0))
+    silent.listen()
+    monkeypatch.setattr(llm, "CONNECT_TIMEOUT", 0.5)
+    cfg = llm.Connection("t", provider="openai-sdk", url=f"http://127.0.0.1:{silent.getsockname()[1]}")
+    start = time.monotonic()
+    with pytest.raises(llm.LLMError, match="no answer from"):
+        llm.list_models(cfg)
+    assert time.monotonic() - start < 5  # one try, no retries
+    silent.close()
 
 
 def test_errors_say_what_went_wrong(server):

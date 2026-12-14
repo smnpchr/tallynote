@@ -274,7 +274,7 @@ def list_models(cfg: Connection) -> list[str]:
     if cfg.provider == "openai-sdk":
         openai, client = _openai_client(cfg)
         with _sdk_errors(openai, cfg):
-            return [m.id for m in client.models.list()]
+            return [m.id for m in client.models.list(timeout=CONNECT_TIMEOUT)]
     with _open(_request(cfg, "models"), CONNECT_TIMEOUT) as r:
         data = json.load(r)
     return [m["id"] for m in data.get("data", []) if "id" in m]
@@ -323,7 +323,9 @@ def _openai_client(cfg: Connection):
     except ImportError as e:
         raise LLMError(f"[llm.{cfg.name}] needs the openai package: "
                        "pip install 'tallynote[openai]'") from e
-    options: dict = {"timeout": READ_TIMEOUT}
+    # One try, as the standard library client makes: the SDK's own retries would leave the
+    # chat silent for minutes before it says the host does not answer.
+    options: dict = {"timeout": openai.Timeout(READ_TIMEOUT, connect=CONNECT_TIMEOUT), "max_retries": 0}
     if cfg.url:  # without one the SDK talks to OpenAI itself
         options["base_url"] = cfg.url
     key = cfg.key
@@ -348,8 +350,12 @@ def _sdk_errors(openai, cfg: Connection, model: str | None = None) -> Iterator[N
         raise LLMError(f"rate limited by {cfg.where}, try again shortly: {e.message}") from e
     except openai.APIStatusError as e:
         raise LLMError(f"{e.status_code} from {cfg.where}: {e.message}") from e
+    except openai.APITimeoutError as e:
+        raise LLMError(f"no answer from {cfg.where} in time: {e}") from e
     except openai.APIConnectionError as e:
         raise LLMError(f"cannot reach {cfg.where}: {e}") from e
+    except openai.OpenAIError as e:  # an error the host sent in the middle of the reply, and the rest
+        raise LLMError(f"{cfg.where}: {e}") from e
 
 
 def _stream_openai(cfg: Connection, model: str, messages: list[dict],
