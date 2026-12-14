@@ -604,6 +604,56 @@ key = "sk-ant-test"
     asyncio.run(run())
 
 
+def test_selecting_copying_and_pasting_in_the_chat(server, tmp_path):
+    from textual import events
+
+    from tallynote.app import PandasEdit
+    from tallynote.chatpanel import ChatPanel, Reply
+
+    async def run():
+        app = PandasEdit(str(tmp_path / "nb.py"))
+        notes = []
+        app.notify = lambda message, **kw: notes.append(message)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.press("f6", *"first", "enter")
+            chat = app.query_one(ChatPanel)
+            for _ in range(200):
+                if chat.replies:
+                    break
+                await pilot.pause(0.05)
+            await pilot.pause(0.2)
+            reply = chat.query(Reply).last()  # a reply can be selected with the mouse, and copied
+            end = (reply.region.width - 1, reply.region.height - 1)
+            await pilot.mouse_down(reply, offset=(0, 0))
+            await pilot.hover(reply, offset=end)
+            await pilot.mouse_up(reply, offset=end)
+            await pilot.press("ctrl+c")
+            assert app.clipboard.startswith("Filter it like this:") and "big = orders[orders.amount > 100]" in app.clipboard
+            assert notes[-1].startswith("Copied ")
+            actions = [w for w in chat.log_view.children if "actions" in w.classes][-1]
+            await pilot.click(actions, offset=(2, 0))  # "▸ copy": the whole reply, as written
+            assert app.clipboard == REPLY
+
+            chat.log_view.focus()  # a paste goes into the question, with all its lines
+            await pilot.pause()
+            chat.log_view.post_message(events.Paste("Traceback:\nKeyError: 'amount'"))
+            await pilot.pause()
+            assert chat.input.text == "Traceback:\nKeyError: 'amount'" and app.focused is chat.input
+            chat.input.post_message(events.Paste("\nmore"))  # a paste in the input, taken once
+            await pilot.pause()
+            await pilot.press("alt+enter", *"why?")  # a new line, not a run of the cell
+            assert chat.input.text == "Traceback:\nKeyError: 'amount'\nmore\nwhy?"
+            await pilot.press("enter")
+            for _ in range(200):
+                if len(chat.replies) == 2:
+                    break
+                await pilot.pause(0.05)
+            assert FakeModel.requests[-1]["body"]["messages"][-1]["content"] == "Traceback:\nKeyError: 'amount'\nmore\nwhy?"
+            assert chat.input.text == ""
+
+    asyncio.run(run())
+
+
 def test_sharing_a_cells_output_sends_its_rows_in_full(server, tmp_path):
     from tallynote.app import PandasEdit
     from tallynote.chatpanel import ChatPanel

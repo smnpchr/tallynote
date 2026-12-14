@@ -208,7 +208,10 @@ replaces that cell after showing the change; the links under the reply do the sa
 for older replies. Nothing runs by itself, and Ctrl+Z takes an insert or a replace
 back. Until the answer starts, the reply shows how long the model has been at it and, for a
 reasoning model (gpt-oss, DeepSeek, Qwen), what it is thinking, dimmed; the thinking is not
-kept in the conversation. Esc stops a reply (once the next piece of it arrives) or leaves the chat. The
+kept in the conversation. Esc stops a reply (once the next piece of it arrives) or leaves the chat.
+Select anything in the chat with the mouse and Ctrl+C copies it; "▸ copy" under a reply
+copies all of it, as the model wrote it. A question can have many lines: a paste keeps them
+all (a traceback, some code), Alt+Enter or Shift+Enter starts a new one, Enter sends. The
 command palette also starts a new conversation.
 
 `samples/shop.py` is a notebook to try the chat on: orders as nested JSON, with
