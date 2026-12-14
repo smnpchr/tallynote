@@ -104,6 +104,7 @@ class Service:
     def census(self, expr: str | None, sources: list[str]) -> dict[str, Any]:
         if self.resolver is None:
             return {"kind": "error", "message": f"pandas is not available in this kernel: {self.pandas_error}"}
+        from .census import SAMPLE_ROWS
         from .display import short
 
         self.resolver.sources = sources
@@ -126,6 +127,8 @@ class Service:
                 top = ", ".join(f"{short(v)} {n:,}" for v, n in vals[:4])
                 if col.distinct and col.distinct > 4:
                     top += f"  ({col.distinct:,} distinct)"
+                if col.values_sampled:
+                    top += f"  (counted in a sample of {SAMPLE_ROWS:,} rows)"
             elif st is not None and st.min is not None:
                 top = f"{short(st.min)} … {short(st.max)}"
             else:

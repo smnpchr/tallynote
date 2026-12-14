@@ -70,6 +70,7 @@ class ChatPanel(Vertical):
         # The reply being waited for: since when, what the model thought so far, and whether
         # it has started on the answer (set from the thread that reads the reply).
         self._asked_at = 0.0
+        self._phase = ""  # what is being waited for, until the first word
         self._thought = ""
         self._writing = False
 
@@ -84,9 +85,9 @@ class ChatPanel(Vertical):
     def log_view(self) -> VerticalScroll:
         return self.query_one("#chat-log", VerticalScroll)
 
-    def add(self, renderable: Any, classes: str = "") -> Static:
+    def add(self, renderable: Any, classes: str = "", before: Static | None = None) -> Static:
         w = Static(renderable, classes=classes)
-        self.log_view.mount(w)
+        self.log_view.mount(w, before=before)
         self.log_view.scroll_end(animate=False)
         return w
 
@@ -197,10 +198,17 @@ class ChatPanel(Vertical):
         self.run_worker(self._answer(cfg), group="chat", exclusive=True)
 
     async def _answer(self, cfg: llm.Connection) -> None:
+        # From Enter on, the reply says what it waits for and for how long: the frames' census,
+        # the model list and the model itself can each take a while.
+        reply = self.add(Text("…", style="dim"), "reply")
+        self._asked_at, self._thought, self._writing = time.monotonic(), "", False
+        self._phase = "reading the notebook's frames"
+        waiting = self.set_interval(WAITING_EVERY, lambda: self._show_waiting(reply))
         try:
             ctx: Context = await self.app.chat_context(  # type: ignore[attr-defined]
                 cfg.context_tokens, self.sharing(cfg))
             if not self.models:  # for the command palette's model choice, and the default
+                self._phase = f"asking {cfg.where} for its models"
                 try:
                     self.models = await asyncio.to_thread(llm.list_models, cfg)
                 except llm.LLMError:
@@ -211,20 +219,19 @@ class ChatPanel(Vertical):
                 if self.model is None:
                     raise llm.LLMError(f"{cfg.where} lists no models: set model in [llm.{cfg.name}]")
             self.set_head(cfg)
-            self.note(f"sent: {ctx.summary()}")
+            self.add(Text(f"sent: {ctx.summary()}"), "note", before=reply)
             messages = [{"role": "system", "content": ctx.text}, *self.history]
-            reply = self.add(Text("…", style="dim"), "reply")
-            self._asked_at, self._thought, self._writing = time.monotonic(), "", False
-            waiting = self.set_interval(WAITING_EVERY, lambda: self._show_waiting(reply))
-            try:
-                text = await asyncio.to_thread(self._stream, cfg, self.model, messages, reply)
-            finally:
-                waiting.stop()
+            self._phase = "waiting for the model"
+            text = "" if self._stop.is_set() else await asyncio.to_thread(
+                self._stream, cfg, self.model, messages, reply)
         except llm.LLMError as e:
             self.history.pop()  # unanswered: asking again should not send it twice
+            if not self._writing:
+                reply.remove()
             self.note(str(e), error=True)
             return
         finally:
+            waiting.stop()
             self.answering = False
         stopped = self._stop.is_set()
         if not text:
@@ -274,7 +281,7 @@ class ChatPanel(Vertical):
             latest = " ".join(self._thought[-THOUGHT_SHOWN * 2:].split())[-THOUGHT_SHOWN:]
             reply.update(Text(f"thinking · {waited} · Esc stops\n…{latest}", style="dim"))
         else:
-            reply.update(Text(f"… waiting for the model · {waited} · Esc stops", style="dim"))
+            reply.update(Text(f"… {self._phase} · {waited} · Esc stops", style="dim"))
         self.log_view.scroll_end(animate=False)
 
     def _redraw(self, reply: Static, text: str) -> None:
