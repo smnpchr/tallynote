@@ -1,8 +1,14 @@
 """Talking to a chat model over a named *connection*: Claude through the Anthropic SDK,
-or any OpenAI-compatible endpoint (Hugging Face, a LiteLLM proxy, a local server).
+or any OpenAI-compatible endpoint (Hugging Face, a LiteLLM proxy, a local server),
+over plain HTTP or through the `openai` SDK.
 
-Editor side. The OpenAI-compatible client is standard library only; Claude needs the
-`anthropic` package (`pip install 'tallynote[claude]'`), imported only when used.
+Editor side. The OpenAI-compatible client is standard library only; `provider = "openai-sdk"`
+goes through the `openai` package instead (`pip install 'tallynote[openai]'`), and Claude
+needs the `anthropic` package (`pip install 'tallynote[claude]'`); both are imported only
+when used. The two OpenAI providers differ in how the url is read: "openai" puts the
+request under `<url>/v1`, while "openai-sdk" sends it to the url exactly as written (so
+`https://ai.example.com` is asked at `https://ai.example.com/chat/completions`), and with
+no url at all it reaches OpenAI itself.
 
 Two connections are built in and need no settings: `claude` (key from
 ANTHROPIC_API_KEY) and `huggingface` (key from HF_TOKEN or Hugging Face's token file).
@@ -16,10 +22,15 @@ More, or changes to those, go in `~/.config/tallynote/config.toml`:
     url = "http://localhost:4000"   # an OpenAI-compatible endpoint
     model = "qwen2.5-coder"         # default: the first the endpoint lists
 
+    [llm.myhost]                    # the same, through the openai package
+    provider = "openai-sdk"
+    url = "https://ai.myhost.example"
+    key_env = "MYHOST_API_KEY"
+
     [llm.claude]                    # changes to a built-in connection
     model = "claude-haiku-5-5"
 
-A connection takes `provider` ("openai", the default, or "anthropic"), `url`, `model`,
+A connection takes `provider` ("openai", the default, "openai-sdk" or "anthropic"), `url`, `model`,
 `models` (what the command palette offers; default: what the endpoint lists), `effort`
 (Claude: low, medium, high, xhigh or max), `context_tokens`, `share_output` (send the
 output of the cell edited last; off by default), and its key as `key_env`
@@ -36,6 +47,7 @@ import tomllib
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 
 CONNECT_TIMEOUT = 10
@@ -48,7 +60,10 @@ CLAUDE_FALLBACK_MODELS = {"claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5
                           "claude-fable-5-2", "claude-fable-5-1"}
 CLAUDE_MAX_TOKENS = 64000
 
-PROVIDERS = ("openai", "anthropic")
+PROVIDERS = ("openai", "openai-sdk", "anthropic")
+# What a provider may also be called in the settings.
+PROVIDER_NAMES = {"claude": "anthropic", "openai_sdk": "openai-sdk",
+                  "openai-python": "openai-sdk", "openai_python": "openai-sdk"}
 # Settings that may stand right under [llm], for every connection, or in a connection's table.
 SHARED = ("effort", "context_tokens", "share_output")
 FIELDS = {"provider", "url", "model", "models", "key", "key_env", "key_file", *SHARED}
@@ -99,6 +114,8 @@ class Connection:
     def where(self) -> str:
         if self.provider == "anthropic":
             return f"Claude API ({self.url})" if self.url else "Claude API"
+        if self.provider == "openai-sdk":
+            return self.url or "OpenAI API"
         return self.url or "?"
 
     @property
@@ -126,7 +143,13 @@ class Connection:
             where.append(self.key_file)
         if self.key_value:
             where.append("the settings file")
-        return " or ".join(where) or ("ANTHROPIC_API_KEY" if self.provider == "anthropic" else "no key")
+        if where:
+            return " or ".join(where)
+        if self.provider == "anthropic":
+            return "ANTHROPIC_API_KEY"
+        if self.provider == "openai-sdk" and not self.url:
+            return "OPENAI_API_KEY"  # only OpenAI itself is sent that key, never another host
+        return "no key"
 
 
 def builtin_connections() -> dict[str, Connection]:
@@ -170,11 +193,12 @@ def _connection(name: str, table: dict, base: Connection | None, shared: dict) -
     conn = base or Connection(name, **shared)
     values = _typed(f"[llm.{name}]", {("key_value" if k == "key" else k): v for k, v in table.items()})
     if "provider" in values:
-        values["provider"] = {"claude": "anthropic"}.get(str(values["provider"]).lower(),
-                                                         str(values["provider"]).lower())
+        named = str(values["provider"]).lower()
+        values["provider"] = PROVIDER_NAMES.get(named, named)
     conn = replace(conn, **values)
     if conn.provider not in PROVIDERS:
-        raise LLMError(f"[llm.{name}]: unknown provider {conn.provider!r}: use \"openai\" or \"anthropic\"")
+        raise LLMError(f"[llm.{name}]: unknown provider {conn.provider!r}: "
+                       f"use {', '.join(repr(p) for p in PROVIDERS)}")
     if conn.provider == "openai" and not conn.url:
         raise LLMError(f"[llm.{name}]: an OpenAI-compatible connection needs a url")
     if conn.provider == "anthropic" and not conn.models:
@@ -247,6 +271,10 @@ def _open(req: urllib.request.Request, timeout: float):
 def list_models(cfg: Connection) -> list[str]:
     if cfg.models:
         return list(cfg.models)
+    if cfg.provider == "openai-sdk":
+        openai, client = _openai_client(cfg)
+        with _sdk_errors(openai, cfg):
+            return [m.id for m in client.models.list()]
     with _open(_request(cfg, "models"), CONNECT_TIMEOUT) as r:
         data = json.load(r)
     return [m["id"] for m in data.get("data", []) if "id" in m]
@@ -257,6 +285,9 @@ def stream_chat(cfg: Connection, model: str, messages: list[dict],
     """The reply, piece by piece as the model writes it. Stops early once `cancelled()` is true."""
     if cfg.provider == "anthropic":
         yield from _stream_claude(cfg, model, messages, cancelled)
+        return
+    if cfg.provider == "openai-sdk":
+        yield from _stream_openai(cfg, model, messages, cancelled)
         return
     req = _request(cfg, "chat/completions", {"model": model, "messages": messages, "stream": True})
     resp = _open(req, READ_TIMEOUT)
@@ -283,6 +314,57 @@ def stream_chat(cfg: Connection, model: str, messages: list[dict],
                     yield piece
     finally:
         resp.close()
+
+
+def _openai_client(cfg: Connection):
+    """The `openai` package and a client for this connection; `url` is its base_url as written."""
+    try:
+        import openai
+    except ImportError as e:
+        raise LLMError(f"[llm.{cfg.name}] needs the openai package: "
+                       "pip install 'tallynote[openai]'") from e
+    options: dict = {"timeout": READ_TIMEOUT}
+    if cfg.url:  # without one the SDK talks to OpenAI itself
+        options["base_url"] = cfg.url
+    key = cfg.key
+    if not key and not cfg.url:  # OpenAI itself, and only it, also takes the SDK's own variable
+        key = os.environ.get("OPENAI_API_KEY")
+    # The SDK insists on a key; endpoints that want none (a local server) take anything.
+    options["api_key"] = key or "none"
+    return openai, openai.OpenAI(**options)
+
+
+@contextmanager
+def _sdk_errors(openai, cfg: Connection, model: str | None = None) -> Iterator[None]:
+    """What the openai package raises, as an LLMError saying where the request went."""
+    try:
+        yield
+    except openai.AuthenticationError as e:
+        raise LLMError(f"{cfg.where} rejected the key from {cfg.key_hint()}: {e.message}") from e
+    except openai.NotFoundError as e:
+        raise LLMError(f"no model {model} at {cfg.where}: {e.message}" if model
+                       else f"404 from {cfg.where}: {e.message}") from e
+    except openai.RateLimitError as e:
+        raise LLMError(f"rate limited by {cfg.where}, try again shortly: {e.message}") from e
+    except openai.APIStatusError as e:
+        raise LLMError(f"{e.status_code} from {cfg.where}: {e.message}") from e
+    except openai.APIConnectionError as e:
+        raise LLMError(f"cannot reach {cfg.where}: {e}") from e
+
+
+def _stream_openai(cfg: Connection, model: str, messages: list[dict],
+                   cancelled: Callable[[], bool]) -> Iterator[str]:
+    """An OpenAI-compatible endpoint through the `openai` package."""
+    openai, client = _openai_client(cfg)
+    with _sdk_errors(openai, cfg, model):
+        with client.chat.completions.create(model=model, messages=messages, stream=True) as stream:
+            for chunk in stream:
+                if cancelled():
+                    return
+                for choice in chunk.choices:
+                    piece = choice.delta.content if choice.delta else None
+                    if piece:
+                        yield piece
 
 
 def _stream_claude(cfg: Connection, model: str, messages: list[dict],

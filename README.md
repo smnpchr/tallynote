@@ -167,11 +167,22 @@ models = ["qwen2.5-coder", "llama3.3"]   # optional: what the palette offers
 [llm.work]
 url = "https://llm.example.com/v1"
 key_env = "WORK_LLM_KEY"   # the key: key_env (a variable), key_file (a file) or key
+
+[llm.myhost]               # the same, through the openai package
+provider = "openai-sdk"
+url = "https://ai.myhost.example"   # sent as written, no /v1 added
+key_env = "MYHOST_API_KEY"
 ```
 
-A connection takes `provider` (`"openai"`, the default, or `"anthropic"`), `url`,
-`model`, `models`, `effort`, `context_tokens` and a key. Claude connections can
-have a `url` too, for a proxy. If Sonnet or Opus declines a question, Anthropic
+A connection takes `provider` (`"openai"`, the default, `"openai-sdk"` or
+`"anthropic"`), `url`, `model`, `models`, `effort`, `context_tokens` and a key.
+Claude connections can have a `url` too, for a proxy. `"openai-sdk"` reaches the
+same OpenAI-compatible endpoints as `"openai"` but over the `openai` package
+(`pip install 'tallynote[openai]'`), which some hosts' SDK-only features and auth
+need; it sends the `url` exactly as written, where `"openai"` puts the request
+under `<url>/v1`, and with no `url` at all it reaches OpenAI itself. Only then is
+the key read from `OPENAI_API_KEY` too; another host gets a key only from this
+connection's `key_env`, `key_file` or `key`. If Sonnet or Opus declines a question, Anthropic
 retries it on a fallback model; Haiku has no fallback. For a one-off from the
 shell, `TALLYNOTE_LLM_URL`, `_PROVIDER`, `_MODEL` and `_KEY` make a connection
 called `env` and start with it. The older form, `url` and `model` right under
@@ -262,7 +273,7 @@ fallback key.
 | `why.py` | step decomposition and hints |
 | `help.py` | kernel side: F1 help and the signatures for parameter hints |
 | `calltip.py` | parameter hints: the call and argument at the cursor, the line to show |
-| `llm.py` | chat model settings; streaming clients for Claude (the optional `anthropic` package) and for OpenAI-compatible URLs (standard library only) |
+| `llm.py` | chat model settings; streaming clients for Claude (the optional `anthropic` package) and for OpenAI-compatible URLs (standard library only, or the optional `openai` package) |
 | `chat.py`, `chatpanel.py` | what a question tells the model, code taken from replies; the chat panel |
 | `indent.py` | indentation for Enter, Backspace, Tab and `else:`, from incomplete code |
 | `pairs.py` | brackets and quotes that close themselves: when to pair, step over, delete or wrap |

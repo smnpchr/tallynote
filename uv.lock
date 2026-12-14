@@ -475,6 +475,23 @@ wheels = [
 ]
 
 [[package]]
+name = "openai"
+version = "3.68.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "anyio" },
+    { name = "httpx2" },
+    { name = "jiter" },
+    { name = "pydantic" },
+    { name = "sniffio" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/a8/77/d50158769fc3c645b55c50c9eb9d35e958b3fe13f1869ccf5144dcc5ad86/openai-3.68.0.tar.gz", hash = "sha256:a04a68c6806814da43fef48d889533437f7407b0ac676444447604b6032e006a", size = 2553289, upload-time = "2026-12-12T04:28:09.691Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6f/c1/a6544b3d4cb0cf0f129ab3a0d66e81be1f1d885225542c90c69eb7008f75/openai-3.68.0-py3-none-any.whl", hash = "sha256:02f47b83d2cb76bc9b6717a41910d142ab5e99c5e1eeed66b1577bcb09f400aa", size = 2683719, upload-time = "2026-12-12T04:28:07.695Z" },
+]
+
+[[package]]
 name = "opentelemetry-api"
 version = "1.46.1"
 source = { registry = "https://pypi.org/simple" }
@@ -817,6 +834,9 @@ dependencies = [
 claude = [
     { name = "anthropic" },
 ]
+openai = [
+    { name = "openai" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -827,10 +847,11 @@ dev = [
 requires-dist = [
     { name = "anthropic", marker = "extra == 'claude'", specifier = ">=2.20.0" },
     { name = "jedi", specifier = ">=0.20.2" },
+    { name = "openai", marker = "extra == 'openai'", specifier = ">=3.68.0" },
     { name = "pandas", specifier = ">=3.1.2" },
     { name = "textual", extras = ["syntax"], specifier = ">=8.2.8" },
 ]
-provides-extras = ["claude"]
+provides-extras = ["claude", "openai"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=9.2.0" }]

@@ -21,7 +21,9 @@ class FakeModel(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path == "/v1/models":
+        # Both paths: the standard library client asks under /v1, the openai package
+        # asks the url as written, which the tests give without it.
+        if self.path in ("/v1/models", "/models"):
             self._json({"data": [{"id": "local-coder"}, {"id": "local-chat"}]})
         else:
             self.send_error(404)
@@ -29,7 +31,7 @@ class FakeModel(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         FakeModel.requests.append({"path": self.path, "body": body, "auth": self.headers.get("Authorization")})
-        if self.path != "/v1/chat/completions":
+        if self.path not in ("/v1/chat/completions", "/chat/completions"):
             self.send_error(404)
             return
         if body["model"] == "missing":
@@ -65,6 +67,7 @@ def server(monkeypatch, tmp_path):
     monkeypatch.delenv("TALLYNOTE_LLM_MODEL", raising=False)
     monkeypatch.delenv("TALLYNOTE_LLM_KEY", raising=False)
     monkeypatch.delenv("TALLYNOTE_LLM_PROVIDER", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)  # the openai package would pick it up
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))  # no settings file of the user's
     yield url
     httpd.shutdown()
@@ -239,6 +242,19 @@ def test_sharing_output_is_off_unless_a_setting_turns_it_on(clean_env, tmp_path)
     assert not llm.load_settings(str(tmp_path / "none.toml")).get("claude").share_output
 
 
+def test_the_openai_package_provider_needs_no_url(clean_env, tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[llm.openai]\nprovider = "openai_sdk"\n\n[llm.myhost]\n'
+                    'provider = "openai-sdk"\nurl = "https://ai.myhost.example"\n')
+    settings = llm.load_settings(str(path))
+    official = settings.get("openai")  # no url: the package talks to OpenAI itself
+    assert (official.provider, official.url, official.where) == ("openai-sdk", None, "OpenAI API")
+    assert official.key_hint() == "OPENAI_API_KEY"
+    myhost = settings.get("myhost")  # "openai_sdk" and "openai-sdk" name the same provider
+    assert (myhost.provider, myhost.where) == ("openai-sdk", "https://ai.myhost.example")
+    assert myhost.key_hint() == "no key"  # OPENAI_API_KEY goes to OpenAI alone
+
+
 def test_bad_settings_say_what_is_wrong(clean_env, tmp_path):
     path = tmp_path / "config.toml"
     for text, message in [('[llm.x]\nprovider = "gemini"\nurl = "u"\n', "unknown provider"),
@@ -257,6 +273,38 @@ def test_streaming_a_reply_and_listing_models(server):
     assert len(pieces) > 1 and "".join(pieces) == REPLY
     sent = FakeModel.requests[-1]
     assert sent["body"]["stream"] and sent["body"]["model"] == "local-coder" and sent["auth"] == "Bearer sk-test"
+
+
+def test_streaming_through_the_openai_package(server):
+    """provider = "openai-sdk": the same endpoint, over the openai client, url as written."""
+    pytest.importorskip("openai")
+    cfg = llm.Connection("t", provider="openai-sdk", url=server, key_value="sk-test")
+    assert llm.list_models(cfg) == ["local-coder", "local-chat"]
+    pieces = list(llm.stream_chat(cfg, "local-coder", [{"role": "user", "content": "hi"}]))
+    assert len(pieces) > 1 and "".join(pieces) == REPLY
+    sent = FakeModel.requests[-1]
+    assert sent["path"] == "/chat/completions"  # no /v1 added to the url
+    assert sent["body"]["stream"] and sent["body"]["model"] == "local-coder" and sent["auth"] == "Bearer sk-test"
+
+
+def test_the_openai_package_stops_when_the_reply_is_cancelled(server):
+    pytest.importorskip("openai")
+    cfg = llm.Connection("t", provider="openai-sdk", url=server)
+    pieces = list(llm.stream_chat(cfg, "local-coder", [{"role": "user", "content": "hi"}],
+                                  cancelled=lambda: True))
+    assert pieces == [] and FakeModel.requests[-1]["auth"] == "Bearer none"  # a key the endpoint ignores
+
+
+def test_openai_package_errors_say_what_went_wrong(server, monkeypatch):
+    pytest.importorskip("openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-not-for-this-host")
+    cfg = llm.Connection("t", provider="openai-sdk", url=server)
+    with pytest.raises(llm.LLMError, match="no such model"):
+        list(llm.stream_chat(cfg, "missing", [{"role": "user", "content": "hi"}]))
+    assert FakeModel.requests[-1]["auth"] == "Bearer none"  # a key of OpenAI's own is not sent here
+    gone = llm.Connection("t", provider="openai-sdk", url="http://127.0.0.1:9")
+    with pytest.raises(llm.LLMError, match="cannot reach http://127.0.0.1:9"):
+        llm.list_models(gone)
 
 
 def test_errors_say_what_went_wrong(server):
