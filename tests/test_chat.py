@@ -49,6 +49,10 @@ class FakeModel(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if body["model"] == "thinker":  # a reasoning model thinks first, in a field of its own
+            for field, thought in [("reasoning_content", "The user wants"), ("reasoning", " big orders.")]:
+                chunk = {"choices": [{"delta": {field: thought, "content": None}}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
         for i in range(0, len(self.reply), 7):
             chunk = {"choices": [{"delta": {"content": self.reply[i:i + 7]}}]}
             self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
@@ -291,6 +295,16 @@ def test_streaming_through_the_openai_package(server):
     sent = FakeModel.requests[-1]
     assert sent["path"] == "/chat/completions"  # no /v1 added to the url
     assert sent["body"]["stream"] and sent["body"]["model"] == "local-coder" and sent["auth"] == "Bearer sk-test"
+
+
+@pytest.mark.parametrize("provider", ["openai", "openai-sdk"])
+def test_a_reasoning_models_thinking_is_kept_apart_from_its_answer(server, provider):
+    if provider == "openai-sdk":
+        pytest.importorskip("openai")
+    cfg = llm.Connection("t", provider=provider, url=server)
+    thought = []
+    pieces = list(llm.stream_chat(cfg, "thinker", [{"role": "user", "content": "hi"}], thinking=thought.append))
+    assert "".join(thought) == "The user wants big orders." and "".join(pieces) == REPLY
 
 
 def test_the_openai_package_stops_when_the_reply_is_cancelled(server):

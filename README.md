@@ -201,7 +201,9 @@ palette shows all of it. Code in a reply goes into the notebook only when asked:
 F7 inserts its code blocks as new cells below the cell edited last, Shift+F7
 replaces that cell after showing the change; the links under the reply do the same
 for older replies. Nothing runs by itself, and Ctrl+Z takes an insert or a replace
-back. Esc stops a reply (once the next piece of it arrives) or leaves the chat. The
+back. Until the answer starts, the reply shows how long the model has been at it and, for a
+reasoning model (gpt-oss, DeepSeek, Qwen), what it is thinking, dimmed; the thinking is not
+kept in the conversation. Esc stops a reply (once the next piece of it arrives) or leaves the chat. The
 command palette also starts a new conversation.
 
 `samples/shop.py` is a notebook to try the chat on: orders as nested JSON, with

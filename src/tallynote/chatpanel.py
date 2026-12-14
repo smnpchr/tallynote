@@ -39,6 +39,8 @@ HF_TOKEN. Your own connections (a LiteLLM proxy, a local server) go there too:
 """
 
 REDRAW_EVERY = 0.1  # seconds between redraws of a reply being written
+WAITING_EVERY = 0.5  # seconds between redraws of the wait for the first word
+THOUGHT_SHOWN = 240  # characters of a reasoning model's latest thinking shown while it thinks
 
 
 class ChatPanel(Vertical):
@@ -65,6 +67,11 @@ class ChatPanel(Vertical):
         self.models: list[str] = []  # what the connection offers, for the command palette
         self._stop = threading.Event()
         self.answering = False
+        # The reply being waited for: since when, what the model thought so far, and whether
+        # it has started on the answer (set from the thread that reads the reply).
+        self._asked_at = 0.0
+        self._thought = ""
+        self._writing = False
 
     def compose(self) -> ComposeResult:
         yield Static(Text("chat · F6 back to the code · Esc stops a reply or closes", style="dim"), id="chat-head")
@@ -207,7 +214,12 @@ class ChatPanel(Vertical):
             self.note(f"sent: {ctx.summary()}")
             messages = [{"role": "system", "content": ctx.text}, *self.history]
             reply = self.add(Text("…", style="dim"), "reply")
-            text = await asyncio.to_thread(self._stream, cfg, self.model, messages, reply)
+            self._asked_at, self._thought, self._writing = time.monotonic(), "", False
+            waiting = self.set_interval(WAITING_EVERY, lambda: self._show_waiting(reply))
+            try:
+                text = await asyncio.to_thread(self._stream, cfg, self.model, messages, reply)
+            finally:
+                waiting.stop()
         except llm.LLMError as e:
             self.history.pop()  # unanswered: asking again should not send it twice
             self.note(str(e), error=True)
@@ -218,7 +230,9 @@ class ChatPanel(Vertical):
         if not text:
             self.history.pop()
             if not stopped:
-                self.note("The model sent an empty reply.", error=True)
+                took = int(time.monotonic() - self._asked_at)
+                self.note(f"The model thought for {took} s but wrote no answer." if self._thought
+                          else "The model sent an empty reply.", error=True)
             reply.update(Text("(stopped)" if stopped else "", style="dim"))
             return
         self.history.append({"role": "assistant", "content": text})
@@ -237,13 +251,31 @@ class ChatPanel(Vertical):
         """In a thread: collect the reply, redrawing it every so often."""
         text = ""
         shown = 0.0
-        for piece in llm.stream_chat(cfg, model, messages, cancelled=self._stop.is_set):
+        for piece in llm.stream_chat(cfg, model, messages, cancelled=self._stop.is_set,
+                                     thinking=self._think):
+            self._writing = True
             text += piece
             now = time.monotonic()
             if now - shown >= REDRAW_EVERY:
                 shown = now
                 self.app.call_from_thread(self._redraw, reply, text)
         return text
+
+    def _think(self, piece: str) -> None:
+        """In the reading thread: a reasoning model's thinking, shown until the answer starts."""
+        self._thought += piece
+
+    def _show_waiting(self, reply: Static) -> None:
+        """Until the first word of the answer: how long it has been, and the latest thinking."""
+        if self._writing:
+            return
+        waited = f"{int(time.monotonic() - self._asked_at)} s"
+        if self._thought:
+            latest = " ".join(self._thought[-THOUGHT_SHOWN * 2:].split())[-THOUGHT_SHOWN:]
+            reply.update(Text(f"thinking · {waited} · Esc stops\n…{latest}", style="dim"))
+        else:
+            reply.update(Text(f"… waiting for the model · {waited} · Esc stops", style="dim"))
+        self.log_view.scroll_end(animate=False)
 
     def _redraw(self, reply: Static, text: str) -> None:
         reply.update(Markdown(text))

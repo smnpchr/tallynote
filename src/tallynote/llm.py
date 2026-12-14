@@ -280,14 +280,30 @@ def list_models(cfg: Connection) -> list[str]:
     return [m["id"] for m in data.get("data", []) if "id" in m]
 
 
+def _reasoning(delta) -> str | None:
+    """What a reasoning model thinks before it answers (gpt-oss, DeepSeek, Qwen and the like).
+
+    Not part of the answer: servers send it apart, as `reasoning_content` (vLLM, llama.cpp,
+    DeepSeek) or `reasoning` (OpenRouter, Ollama, Groq). `delta` is a dict or an SDK object."""
+    for name in ("reasoning_content", "reasoning"):
+        piece = delta.get(name) if isinstance(delta, dict) else getattr(delta, name, None)
+        if isinstance(piece, str) and piece:
+            return piece
+    return None
+
+
 def stream_chat(cfg: Connection, model: str, messages: list[dict],
-                cancelled: Callable[[], bool] = lambda: False) -> Iterator[str]:
-    """The reply, piece by piece as the model writes it. Stops early once `cancelled()` is true."""
+                cancelled: Callable[[], bool] = lambda: False,
+                thinking: Callable[[str], None] | None = None) -> Iterator[str]:
+    """The reply, piece by piece as the model writes it. Stops early once `cancelled()` is true.
+
+    What a reasoning model thinks before answering goes to `thinking`, not into the reply."""
+    thinking = thinking or (lambda piece: None)
     if cfg.provider == "anthropic":
         yield from _stream_claude(cfg, model, messages, cancelled)
         return
     if cfg.provider == "openai-sdk":
-        yield from _stream_openai(cfg, model, messages, cancelled)
+        yield from _stream_openai(cfg, model, messages, cancelled, thinking)
         return
     req = _request(cfg, "chat/completions", {"model": model, "messages": messages, "stream": True})
     resp = _open(req, READ_TIMEOUT)
@@ -309,7 +325,11 @@ def stream_chat(cfg: Connection, model: str, messages: list[dict],
                 raise LLMError(str(chunk["error"].get("message", chunk["error"]))
                                if isinstance(chunk["error"], dict) else str(chunk["error"]))
             for choice in chunk.get("choices", []):
-                piece = (choice.get("delta") or {}).get("content")
+                delta = choice.get("delta") or {}
+                thought = _reasoning(delta)
+                if thought:
+                    thinking(thought)
+                piece = delta.get("content")
                 if piece:
                     yield piece
     finally:
@@ -359,7 +379,7 @@ def _sdk_errors(openai, cfg: Connection, model: str | None = None) -> Iterator[N
 
 
 def _stream_openai(cfg: Connection, model: str, messages: list[dict],
-                   cancelled: Callable[[], bool]) -> Iterator[str]:
+                   cancelled: Callable[[], bool], thinking: Callable[[str], None]) -> Iterator[str]:
     """An OpenAI-compatible endpoint through the `openai` package."""
     openai, client = _openai_client(cfg)
     with _sdk_errors(openai, cfg, model):
@@ -368,9 +388,13 @@ def _stream_openai(cfg: Connection, model: str, messages: list[dict],
                 if cancelled():
                     return
                 for choice in chunk.choices:
-                    piece = choice.delta.content if choice.delta else None
-                    if piece:
-                        yield piece
+                    if not choice.delta:
+                        continue
+                    thought = _reasoning(choice.delta)
+                    if thought:
+                        thinking(thought)
+                    if choice.delta.content:
+                        yield choice.delta.content
 
 
 def _stream_claude(cfg: Connection, model: str, messages: list[dict],
