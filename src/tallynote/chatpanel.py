@@ -20,7 +20,7 @@ from textual.containers import Vertical, VerticalScroll
 from textual.widgets import Input, Static
 
 from . import llm
-from .chat import Context, code_blocks
+from .chat import CHARS_PER_TOKEN, Context, code_blocks, fit_request
 
 SETUP = """\
 Chat needs a connection to a model. Pick one in the command palette (Ctrl+P):
@@ -130,6 +130,14 @@ class ChatPanel(Vertical):
         if self.history:
             self.note(f"Now asking {name} ({cfg.where}); the conversation so far goes along.")
 
+    @staticmethod
+    def budget_tokens(cfg: llm.Connection | None) -> int:
+        """How much notebook and data a question carries: `context_tokens`, and never more
+        than half of what a request may hold, so the conversation has room."""
+        if cfg is None:
+            return 6000
+        return min(cfg.context_tokens, cfg.max_request_bytes // 2 // CHARS_PER_TOKEN)
+
     def sharing(self, cfg: llm.Connection | None) -> bool:
         """Whether questions carry the output of the cell edited last. `cfg` None: the current one."""
         if self.share_output is not None:
@@ -206,7 +214,7 @@ class ChatPanel(Vertical):
         waiting = self.set_interval(WAITING_EVERY, lambda: self._show_waiting(reply))
         try:
             ctx: Context = await self.app.chat_context(  # type: ignore[attr-defined]
-                cfg.context_tokens, self.sharing(cfg))
+                self.budget_tokens(cfg), self.sharing(cfg))
             if not self.models:  # for the command palette's model choice, and the default
                 self._phase = f"asking {cfg.where} for its models"
                 try:
@@ -219,8 +227,21 @@ class ChatPanel(Vertical):
                 if self.model is None:
                     raise llm.LLMError(f"{cfg.where} lists no models: set model in [llm.{cfg.name}]")
             self.set_head(cfg)
-            self.add(Text(f"sent: {ctx.summary()}"), "note", before=reply)
-            messages = [{"role": "system", "content": ctx.text}, *self.history]
+            try:
+                fitted = fit_request(ctx.text, self.history, cfg.max_request_bytes)
+            except ValueError as e:
+                raise llm.LLMError(f"Not sent: {e}, over max_request_bytes = "
+                                   f"{cfg.max_request_bytes:,} in [llm.{cfg.name}]") from e
+            sent = f"sent: {ctx.summary()}"
+            if fitted.turns_left_out:
+                sent += (f" · the {fitted.turns_left_out} oldest question{'s' * (fitted.turns_left_out != 1)}"
+                         f" and replies left out")
+            if fitted.system_shortened:
+                sent += " · notebook shortened"
+            if fitted.turns_left_out or fitted.system_shortened:
+                sent += f" (request limit {cfg.max_request_bytes:,} bytes)"
+            self.add(Text(sent), "note", before=reply)
+            messages = fitted.messages
             self._phase = "waiting for the model"
             text = "" if self._stop.is_set() else await asyncio.to_thread(
                 self._stream, cfg, self.model, messages, reply)

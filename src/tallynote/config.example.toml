@@ -24,6 +24,13 @@
 # here for every connection, or in a connection's table for that one alone.
 # share_output = false
 
+# No request is bigger than this many bytes, the conversation so far included:
+# the oldest questions and replies are left out first, then the end of the
+# notebook. Measured with every character beyond ASCII written as \uXXXX, so
+# the real request is never bigger. The notebook and its data take at most half,
+# and never more than context_tokens. Default 300000 (300 KB); at least 10000.
+# max_request_bytes = 300_000
+
 # Claude only: how hard the model thinks before it answers. low (the default),
 # medium, high, xhigh or max. Higher is slower and costs more tokens.
 # effort = "low"
@@ -67,6 +74,7 @@
 #   effort          as above, for this connection
 #   context_tokens  as above, for this connection
 #   share_output    as above, for this connection
+#   max_request_bytes  as above, for this connection
 #
 # The key is looked up in that order: key, then key_env, then key_file.
 

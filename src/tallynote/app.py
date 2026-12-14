@@ -1699,7 +1699,7 @@ class PandasEdit(App):
             cfg = chat.current()
         except llm.LLMError:
             cfg = None
-        ctx = await self.chat_context(cfg.context_tokens if cfg else 6000, chat.sharing(cfg))
+        ctx = await self.chat_context(chat.budget_tokens(cfg), chat.sharing(cfg))
         if not chat.display:
             self.action_chat()
         chat.note(f"What a question carries now ({ctx.summary()}):\n\n{ctx.text}")

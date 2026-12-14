@@ -434,6 +434,61 @@ def test_shared_output_follows_the_cell_and_keeps_to_the_budget():
     assert "What it showed" not in build_context([], cells, 1, None, 2000, output="").text
 
 
+def wide_frame(columns):
+    return {"kind": "census", "name": "wide", "rows": 10, "source": "live", "columns": [
+        {"name": f"column_{i}", "dtype": "str", "null": "", "top": "Berlin 3, Köln 2", "group": "populated"}
+        for i in range(columns)]}
+
+
+def test_no_part_of_the_context_outgrows_the_budget():
+    """The first frame, the cell being edited and its error used to go whole, however big."""
+    huge_cell = "data = " + repr(list(range(200_000)))
+    ctx = build_context([wide_frame(8000)], [huge_cell, "y = 2"], 0, "Traceback\n" + "x" * 500_000 + "\nValueError: bad",
+                        budget_tokens=6000)
+    assert len(ctx.text) < 6000 * 4 + 3000
+    assert "… 7," in ctx.text and "more columns, left out" in ctx.text and "column_0:" in ctx.text
+    assert "ValueError: bad" in ctx.text  # the end of the error is kept
+    assert "more characters of this cell left out" in ctx.text and ctx.text.count("data = [0, 1, 2") == 1
+    summary = ctx.summary()
+    assert "columns of wide" in summary and "characters of cell 1" in summary and "most of the error" in summary
+    small = build_context([wide_frame(3)], ["x = 1"], 0, "ValueError: bad", budget_tokens=6000)
+    assert small.shortened == [] and "left out" not in small.summary()
+
+
+def test_a_request_never_outgrows_its_limit():
+    from tallynote.chat import fit_request, request_bytes
+
+    limit = 30_000
+    history = []
+    for i in range(40):
+        history += [{"role": "user", "content": f"question {i}: " + "ä" * 300},
+                    {"role": "assistant", "content": f"reply {i}: " + "ö" * 600}]
+    history.append({"role": "user", "content": "the last question"})
+    fitted = fit_request("system " + "ü" * 2_000, history, limit)
+    assert request_bytes(fitted.messages) <= limit
+    assert fitted.messages[-1]["content"] == "the last question" and fitted.turns_left_out > 0
+    assert fitted.messages[1]["content"].startswith("question ")  # whole turns go, oldest first
+    assert not fitted.system_shortened
+
+    fitted = fit_request("ü" * 100_000, history[-1:], limit)  # 6 bytes a character, escaped
+    assert request_bytes(fitted.messages) <= limit and fitted.system_shortened
+    assert fitted.messages[0]["content"].endswith("(the rest left out: request limit)")
+
+    with pytest.raises(ValueError, match="the question alone"):
+        fit_request("system", [{"role": "user", "content": "x" * 40_000}], limit)
+
+
+def test_the_request_limit_is_a_setting(clean_env, tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("[llm]\nmax_request_bytes = 300_000\n\n[llm.small]\nurl = \"u\"\nmax_request_bytes = 50000\n")
+    settings = llm.load_settings(str(path))
+    assert settings.get("claude").max_request_bytes == 300_000 and settings.get("small").max_request_bytes == 50_000
+    assert llm.load_settings(str(tmp_path / "none.toml")).get("claude").max_request_bytes == 300_000
+    path.write_text("[llm]\nmax_request_bytes = 500\n")
+    with pytest.raises(llm.LLMError, match="at least 10000"):
+        llm.load_settings(str(path))
+
+
 def test_only_python_code_blocks_are_taken():
     reply = "```python\na = 1\n```\n```bash\npip install x\n```\n```\nb = 2\n```"
     assert code_blocks(reply) == ["a = 1", "b = 2"]

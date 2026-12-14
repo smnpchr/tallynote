@@ -33,7 +33,8 @@ More, or changes to those, go in `~/.config/tallynote/config.toml`:
 A connection takes `provider` ("openai", the default, "openai-sdk" or "anthropic"), `url`, `model`,
 `models` (what the command palette offers; default: what the endpoint lists), `effort`
 (Claude: low, medium, high, xhigh or max), `context_tokens`, `share_output` (send the
-output of the cell edited last; off by default), and its key as `key_env`
+output of the cell edited last; off by default), `max_request_bytes` (no request is
+bigger, the conversation included; default 300000), and its key as `key_env`
 (the name of an environment variable), `key_file` (a file holding it) or `key`.
 The command palette switches connections and models; the conversation carries over.
 TALLYNOTE_LLM_URL, _PROVIDER, _MODEL and _KEY make one more connection, `env`.
@@ -65,7 +66,7 @@ PROVIDERS = ("openai", "openai-sdk", "anthropic")
 PROVIDER_NAMES = {"claude": "anthropic", "openai_sdk": "openai-sdk",
                   "openai-python": "openai-sdk", "openai_python": "openai-sdk"}
 # Settings that may stand right under [llm], for every connection, or in a connection's table.
-SHARED = ("effort", "context_tokens", "share_output")
+SHARED = ("effort", "context_tokens", "share_output", "max_request_bytes")
 FIELDS = {"provider", "url", "model", "models", "key", "key_env", "key_file", *SHARED}
 
 
@@ -109,6 +110,7 @@ class Connection:
     effort: str = "low"  # Claude only
     context_tokens: int = 6000
     share_output: bool = False  # send the output of the cell edited last: real rows, so opt-in
+    max_request_bytes: int = 300_000  # no question is sent bigger than this, conversation included
 
     @property
     def where(self) -> str:
@@ -179,8 +181,11 @@ class Settings:
 
 def _typed(where: str, values: dict) -> dict:
     values = dict(values)
-    if "context_tokens" in values:
-        values["context_tokens"] = int(values["context_tokens"])
+    for name in ("context_tokens", "max_request_bytes"):
+        if name in values:
+            values[name] = int(values[name])
+    if values.get("max_request_bytes", 10_000) < 10_000:
+        raise LLMError(f"{where}: max_request_bytes is at least 10000")
     if "share_output" in values and not isinstance(values["share_output"], bool):
         raise LLMError(f"{where}: share_output is true or false")
     return values
