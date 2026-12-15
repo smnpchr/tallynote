@@ -270,6 +270,30 @@ def test_large_frames_rank_columns_from_a_sample(monkeypatch):
     assert c.stats("c").nulls == 90 and c.stats("c").min == 1.0
 
 
+def test_nested_cells_are_counted_by_their_text_in_a_sample(monkeypatch):
+    """Lists, dicts and arrays (parquet's lists) are slow for pandas to count: their text, sampled."""
+    import numpy as np
+
+    import tallynote.census as census_mod
+
+    monkeypatch.setattr(census_mod, "SAMPLE_ROWS", 10)
+    df = pd.DataFrame({"items": [np.array([{"sku": f"SKU-{i % 3}"}], dtype=object) for i in range(100)],
+                       "tags": [["a", "b"]] * 99 + [None],
+                       "city": ["Berlin"] * 100})
+    c = census_mod.FrameCensus.of(df)
+    items = c.values("items")
+    assert [str(v) for v, _ in items][0].startswith("[{'sku': 'SKU-")  # a list's text, not array(...)
+    assert sum(n for _, n in items) == 10 and c.columns["items"].values_sampled  # 10 of 100 rows
+    assert c.columns["items"].describe() == "object · 3 distinct in a sample"
+    assert [(str(v), n) for v, n in c.values("tags")] == [("['a', 'b']", 10)]
+    assert c.values("city") == [("Berlin", 100)] and not c.columns["city"].values_sampled  # text: exact
+
+
+def test_values_of_nested_cells_are_never_offered_as_strings():
+    ns = {"pd": pd, "df": pd.DataFrame({"tags": [["a", "b"], ["c"]]})}
+    assert labels(run('df[df.tags == "', ns)) == []
+
+
 def test_call_sites_find_the_argument_at_the_cursor():
     from tallynote.calltip import call_sites, current_param
 

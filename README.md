@@ -167,11 +167,23 @@ models = ["qwen2.5-coder", "llama3.3"]   # optional: what the palette offers
 [llm.work]
 url = "https://llm.example.com/v1"
 key_env = "WORK_LLM_KEY"   # the key: key_env (a variable), key_file (a file) or key
+
+[llm.myhost]               # the same, through the openai package
+provider = "openai-sdk"
+url = "https://ai.myhost.example"   # sent as written, no /v1 added
+key_env = "MYHOST_API_KEY"
 ```
 
-A connection takes `provider` (`"openai"`, the default, or `"anthropic"`), `url`,
-`model`, `models`, `effort`, `context_tokens` and a key. Claude connections can
-have a `url` too, for a proxy. If Sonnet or Opus declines a question, Anthropic
+A connection takes `provider` (`"openai"`, the default, `"openai-sdk"` or
+`"anthropic"`), `url`, `model`, `models`, `effort`, `context_tokens`,
+`max_request_bytes` and a key.
+Claude connections can have a `url` too, for a proxy. `"openai-sdk"` reaches the
+same OpenAI-compatible endpoints as `"openai"` but over the `openai` package
+(`pip install 'tallynote[openai]'`), which some hosts' SDK-only features and auth
+need; it sends the `url` exactly as written, where `"openai"` puts the request
+under `<url>/v1`, and with no `url` at all it reaches OpenAI itself. Only then is
+the key read from `OPENAI_API_KEY` too; another host gets a key only from this
+connection's `key_env`, `key_file` or `key`. If Sonnet or Opus declines a question, Anthropic
 retries it on a fallback model; Haiku has no fallback. For a one-off from the
 shell, `TALLYNOTE_LLM_URL`, `_PROVIDER`, `_MODEL` and `_KEY` make a connection
 called `env` and start with it. The older form, `url` and `model` right under
@@ -179,7 +191,11 @@ called `env` and start with it. The older form, `url` and `model` right under
 
 Each question carries the census of every frame (columns, types, missing share,
 most frequent values or the range; no rows), the cells, nearest to the one being
-edited first, and that cell's last error, as far as `context_tokens` allows.
+edited first, and that cell's last error, as far as `context_tokens` allows; a
+frame with too many columns, a long cell or a long error is shortened to fit. The
+whole request, the conversation so far included, is never bigger than
+`max_request_bytes` (default 300,000): the oldest questions and replies are left
+out first. The size of a table makes no difference: its rows are not sent.
 "Chat: share cell output" in the command palette adds what that cell showed when it
 last ran: what it printed, and its value, a table's first 20 rows with every value in
 full. That sends real rows, so it is off until you turn it on, for the session there
@@ -190,7 +206,12 @@ palette shows all of it. Code in a reply goes into the notebook only when asked:
 F7 inserts its code blocks as new cells below the cell edited last, Shift+F7
 replaces that cell after showing the change; the links under the reply do the same
 for older replies. Nothing runs by itself, and Ctrl+Z takes an insert or a replace
-back. Esc stops a reply (once the next piece of it arrives) or leaves the chat. The
+back. Until the answer starts, the reply shows how long the model has been at it and, for a
+reasoning model (gpt-oss, DeepSeek, Qwen), what it is thinking, dimmed; the thinking is not
+kept in the conversation. Esc stops a reply (once the next piece of it arrives) or leaves the chat.
+Select anything in the chat with the mouse and Ctrl+C copies it; "▸ copy" under a reply
+copies all of it, as the model wrote it. A question can have many lines: a paste keeps them
+all (a traceback, some code), Alt+Enter or Shift+Enter starts a new one, Enter sends. The
 command palette also starts a new conversation.
 
 `samples/shop.py` is a notebook to try the chat on: orders as nested JSON, with
@@ -262,7 +283,7 @@ fallback key.
 | `why.py` | step decomposition and hints |
 | `help.py` | kernel side: F1 help and the signatures for parameter hints |
 | `calltip.py` | parameter hints: the call and argument at the cursor, the line to show |
-| `llm.py` | chat model settings; streaming clients for Claude (the optional `anthropic` package) and for OpenAI-compatible URLs (standard library only) |
+| `llm.py` | chat model settings; streaming clients for Claude (the optional `anthropic` package) and for OpenAI-compatible URLs (standard library only, or the optional `openai` package) |
 | `chat.py`, `chatpanel.py` | what a question tells the model, code taken from replies; the chat panel |
 | `indent.py` | indentation for Enter, Backspace, Tab and `else:`, from incomplete code |
 | `pairs.py` | brackets and quotes that close themselves: when to pair, step over, delete or wrap |

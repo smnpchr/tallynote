@@ -24,6 +24,13 @@
 # here for every connection, or in a connection's table for that one alone.
 # share_output = false
 
+# No request is bigger than this many bytes, the conversation so far included:
+# the oldest questions and replies are left out first, then the end of the
+# notebook. Measured with every character beyond ASCII written as \uXXXX, so
+# the real request is never bigger. The notebook and its data take at most half,
+# and never more than context_tokens. Default 300000 (300 KB); at least 10000.
+# max_request_bytes = 300_000
+
 # Claude only: how hard the model thinks before it answers. low (the default),
 # medium, high, xhigh or max. Higher is slower and costs more tokens.
 # effort = "low"
@@ -54,8 +61,10 @@
 # Any [llm.<name>] table that is not a built-in makes a new connection. Every
 # connection takes these settings:
 #
-#   provider        "openai" (any OpenAI-compatible URL; the default) or "anthropic"
-#   url             the endpoint; needed for "openai", optional for "anthropic" (a proxy)
+#   provider        "openai" (any OpenAI-compatible URL; the default), "openai-sdk"
+#                   (the same, through the openai package) or "anthropic"
+#   url             the endpoint; needed for "openai", optional for "openai-sdk"
+#                   (without one it reaches OpenAI itself) and for "anthropic" (a proxy)
 #   model           the model to start with; default: the first of `models`, else the
 #                   first the endpoint lists
 #   models          what the command palette offers; default: what the endpoint lists
@@ -65,6 +74,7 @@
 #   effort          as above, for this connection
 #   context_tokens  as above, for this connection
 #   share_output    as above, for this connection
+#   max_request_bytes  as above, for this connection
 #
 # The key is looked up in that order: key, then key_env, then key_file.
 
@@ -82,3 +92,15 @@
 # url = "https://llm.example.com/v1"
 # key_env = "WORK_LLM_KEY"
 # model = "some-model"
+
+# The same over the openai package (`pip install 'tallynote[openai]'`) instead of
+# plain HTTP. The url is sent exactly as written: the request below goes to
+# https://ai.myhost.example/chat/completions, while "openai" would ask /v1/chat/completions.
+# Leave the url out to reach OpenAI itself; only then is the key taken from
+# OPENAI_API_KEY as well, so no other host is ever sent that key.
+#
+# [llm.myhost]
+# provider = "openai-sdk"
+# url = "https://ai.myhost.example"
+# key_env = "MYHOST_API_KEY"
+# model = "openai/gpt-oss-120b"

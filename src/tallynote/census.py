@@ -6,6 +6,8 @@ It is built in tiers, so each completion pays only for what it shows:
 - null fractions, for ranking columns populated / sparse / empty: from a sample
   of at most SAMPLE_ROWS rows spread evenly over the frame (marked ≈ when sampled);
 - observed values of one column: counted the first time completion asks for them;
+  for columns of lists, dicts or arrays (nested JSON, parquet lists and structs), by
+  their text and in that sample, since pandas counts such cells slowly;
 - exact nulls and min/max: only in `stats()`, for the census panel.
 """
 
@@ -15,6 +17,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 TOP_VALUES = 200  # values kept per column; completion filters within these
@@ -29,6 +32,7 @@ class ColumnSummary:
     approx: bool = False  # null_fraction comes from a sample
     _values: list[tuple[Any, int]] | None = None
     distinct: int | None = None
+    values_sampled: bool = False  # values and distinct were counted in a sample (nested cells)
 
     @property
     def group(self) -> str:
@@ -50,8 +54,32 @@ class ColumnSummary:
             approx = "≈" if self.approx else ""
             parts.append(f"{approx}{pct:.0f}% null" if pct >= 1 else f"{approx}<1% null")
         if self.distinct is not None:
-            parts.append(f"{self.distinct:,} distinct")
+            parts.append(f"{self.distinct:,} distinct" + (" in a sample" if self.values_sampled else ""))
         return " · ".join(parts)
+
+
+@dataclass(frozen=True)
+class Nested:
+    """A cell holding a list, dict or array, stood for by its text: counted and shown, never
+    offered as a literal to insert."""
+    text: str
+
+    @classmethod
+    def of(cls, v: Any) -> "Nested":
+        return cls(repr(v.tolist() if hasattr(v, "tolist") else v))
+
+    def __str__(self) -> str:
+        return self.text
+
+
+def _is_nested(s: pd.Series) -> bool:
+    """Whether the column's cells are lists, dicts or arrays, judged by its first value."""
+    if s.dtype != object:
+        return False
+    present = s[s.notna()]
+    if present.empty:
+        return False
+    return isinstance(present.iloc[0], (list, tuple, dict, set, np.ndarray))  # parquet lists: arrays
 
 
 @dataclass
@@ -98,8 +126,16 @@ class FrameCensus:
         if col._values is None:
             col._values = []
             if self._frame is not None:
+                s = self._frame[column]
                 try:
-                    vc = self._frame[column].value_counts(dropna=True)
+                    if isinstance(s, pd.Series) and _is_nested(s):
+                        # pandas hashes such cells one by one, slowly (minutes for a few hundred
+                        # thousand rows): count their text instead, in a sample of a long frame.
+                        if len(s) > SAMPLE_ROWS:
+                            s = s.iloc[:: -(-len(s) // SAMPLE_ROWS)]
+                            col.values_sampled = True
+                        s = s[s.notna()].map(Nested.of)
+                    vc = s.value_counts(dropna=True)
                     col.distinct = len(vc)
                     col._values = [(v, int(n)) for v, n in vc.head(TOP_VALUES).items()]
                 except (TypeError, ValueError):  # unhashable cells, e.g. lists

@@ -21,7 +21,9 @@ class FakeModel(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path == "/v1/models":
+        # Both paths: the standard library client asks under /v1, the openai package
+        # asks the url as written, which the tests give without it.
+        if self.path in ("/v1/models", "/models"):
             self._json({"data": [{"id": "local-coder"}, {"id": "local-chat"}]})
         else:
             self.send_error(404)
@@ -29,8 +31,14 @@ class FakeModel(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         FakeModel.requests.append({"path": self.path, "body": body, "auth": self.headers.get("Authorization")})
-        if self.path != "/v1/chat/completions":
+        if self.path not in ("/v1/chat/completions", "/chat/completions"):
             self.send_error(404)
+            return
+        if body["model"] == "fails-midway":  # an error sent as an event of the stream
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"error": {"message": "model overloaded"}}\n\n')
             return
         if body["model"] == "missing":
             self.send_response(400)
@@ -41,6 +49,10 @@ class FakeModel(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if body["model"] == "thinker":  # a reasoning model thinks first, in a field of its own
+            for field, thought in [("reasoning_content", "The user wants"), ("reasoning", " big orders.")]:
+                chunk = {"choices": [{"delta": {field: thought, "content": None}}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
         for i in range(0, len(self.reply), 7):
             chunk = {"choices": [{"delta": {"content": self.reply[i:i + 7]}}]}
             self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
@@ -65,6 +77,7 @@ def server(monkeypatch, tmp_path):
     monkeypatch.delenv("TALLYNOTE_LLM_MODEL", raising=False)
     monkeypatch.delenv("TALLYNOTE_LLM_KEY", raising=False)
     monkeypatch.delenv("TALLYNOTE_LLM_PROVIDER", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)  # the openai package would pick it up
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))  # no settings file of the user's
     yield url
     httpd.shutdown()
@@ -239,6 +252,19 @@ def test_sharing_output_is_off_unless_a_setting_turns_it_on(clean_env, tmp_path)
     assert not llm.load_settings(str(tmp_path / "none.toml")).get("claude").share_output
 
 
+def test_the_openai_package_provider_needs_no_url(clean_env, tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[llm.openai]\nprovider = "openai_sdk"\n\n[llm.myhost]\n'
+                    'provider = "openai-sdk"\nurl = "https://ai.myhost.example"\n')
+    settings = llm.load_settings(str(path))
+    official = settings.get("openai")  # no url: the package talks to OpenAI itself
+    assert (official.provider, official.url, official.where) == ("openai-sdk", None, "OpenAI API")
+    assert official.key_hint() == "OPENAI_API_KEY"
+    myhost = settings.get("myhost")  # "openai_sdk" and "openai-sdk" name the same provider
+    assert (myhost.provider, myhost.where) == ("openai-sdk", "https://ai.myhost.example")
+    assert myhost.key_hint() == "no key"  # OPENAI_API_KEY goes to OpenAI alone
+
+
 def test_bad_settings_say_what_is_wrong(clean_env, tmp_path):
     path = tmp_path / "config.toml"
     for text, message in [('[llm.x]\nprovider = "gemini"\nurl = "u"\n', "unknown provider"),
@@ -257,6 +283,67 @@ def test_streaming_a_reply_and_listing_models(server):
     assert len(pieces) > 1 and "".join(pieces) == REPLY
     sent = FakeModel.requests[-1]
     assert sent["body"]["stream"] and sent["body"]["model"] == "local-coder" and sent["auth"] == "Bearer sk-test"
+
+
+def test_streaming_through_the_openai_package(server):
+    """provider = "openai-sdk": the same endpoint, over the openai client, url as written."""
+    pytest.importorskip("openai")
+    cfg = llm.Connection("t", provider="openai-sdk", url=server, key_value="sk-test")
+    assert llm.list_models(cfg) == ["local-coder", "local-chat"]
+    pieces = list(llm.stream_chat(cfg, "local-coder", [{"role": "user", "content": "hi"}]))
+    assert len(pieces) > 1 and "".join(pieces) == REPLY
+    sent = FakeModel.requests[-1]
+    assert sent["path"] == "/chat/completions"  # no /v1 added to the url
+    assert sent["body"]["stream"] and sent["body"]["model"] == "local-coder" and sent["auth"] == "Bearer sk-test"
+
+
+@pytest.mark.parametrize("provider", ["openai", "openai-sdk"])
+def test_a_reasoning_models_thinking_is_kept_apart_from_its_answer(server, provider):
+    if provider == "openai-sdk":
+        pytest.importorskip("openai")
+    cfg = llm.Connection("t", provider=provider, url=server)
+    thought = []
+    pieces = list(llm.stream_chat(cfg, "thinker", [{"role": "user", "content": "hi"}], thinking=thought.append))
+    assert "".join(thought) == "The user wants big orders." and "".join(pieces) == REPLY
+
+
+def test_the_openai_package_stops_when_the_reply_is_cancelled(server):
+    pytest.importorskip("openai")
+    cfg = llm.Connection("t", provider="openai-sdk", url=server)
+    pieces = list(llm.stream_chat(cfg, "local-coder", [{"role": "user", "content": "hi"}],
+                                  cancelled=lambda: True))
+    assert pieces == [] and FakeModel.requests[-1]["auth"] == "Bearer none"  # a key the endpoint ignores
+
+
+def test_openai_package_errors_say_what_went_wrong(server, monkeypatch):
+    pytest.importorskip("openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-not-for-this-host")
+    cfg = llm.Connection("t", provider="openai-sdk", url=server)
+    with pytest.raises(llm.LLMError, match="no such model"):
+        list(llm.stream_chat(cfg, "missing", [{"role": "user", "content": "hi"}]))
+    assert FakeModel.requests[-1]["auth"] == "Bearer none"  # a key of OpenAI's own is not sent here
+    with pytest.raises(llm.LLMError, match="model overloaded"):
+        list(llm.stream_chat(cfg, "fails-midway", [{"role": "user", "content": "hi"}]))
+    gone = llm.Connection("t", provider="openai-sdk", url="http://127.0.0.1:9")
+    with pytest.raises(llm.LLMError, match="cannot reach http://127.0.0.1:9"):
+        llm.list_models(gone)
+
+
+def test_a_host_that_does_not_answer_is_reported_soon(monkeypatch):
+    pytest.importorskip("openai")
+    import socket
+    import time
+
+    silent = socket.socket()  # accepts the connection, never says a word
+    silent.bind(("127.0.0.1", 0))
+    silent.listen()
+    monkeypatch.setattr(llm, "CONNECT_TIMEOUT", 0.5)
+    cfg = llm.Connection("t", provider="openai-sdk", url=f"http://127.0.0.1:{silent.getsockname()[1]}")
+    start = time.monotonic()
+    with pytest.raises(llm.LLMError, match="no answer from"):
+        llm.list_models(cfg)
+    assert time.monotonic() - start < 5  # one try, no retries
+    silent.close()
 
 
 def test_errors_say_what_went_wrong(server):
@@ -345,6 +432,61 @@ def test_shared_output_follows_the_cell_and_keeps_to_the_budget():
     assert ctx.output == "cut" and "(shortened)" in ctx.text and len(ctx.text) < 600 * 4
     assert build_context([], cells, 1, None, 2000).output == ""  # not shared: nothing about it
     assert "What it showed" not in build_context([], cells, 1, None, 2000, output="").text
+
+
+def wide_frame(columns):
+    return {"kind": "census", "name": "wide", "rows": 10, "source": "live", "columns": [
+        {"name": f"column_{i}", "dtype": "str", "null": "", "top": "Berlin 3, Köln 2", "group": "populated"}
+        for i in range(columns)]}
+
+
+def test_no_part_of_the_context_outgrows_the_budget():
+    """The first frame, the cell being edited and its error used to go whole, however big."""
+    huge_cell = "data = " + repr(list(range(200_000)))
+    ctx = build_context([wide_frame(8000)], [huge_cell, "y = 2"], 0, "Traceback\n" + "x" * 500_000 + "\nValueError: bad",
+                        budget_tokens=6000)
+    assert len(ctx.text) < 6000 * 4 + 3000
+    assert "… 7," in ctx.text and "more columns, left out" in ctx.text and "column_0:" in ctx.text
+    assert "ValueError: bad" in ctx.text  # the end of the error is kept
+    assert "more characters of this cell left out" in ctx.text and ctx.text.count("data = [0, 1, 2") == 1
+    summary = ctx.summary()
+    assert "columns of wide" in summary and "characters of cell 1" in summary and "most of the error" in summary
+    small = build_context([wide_frame(3)], ["x = 1"], 0, "ValueError: bad", budget_tokens=6000)
+    assert small.shortened == [] and "left out" not in small.summary()
+
+
+def test_a_request_never_outgrows_its_limit():
+    from tallynote.chat import fit_request, request_bytes
+
+    limit = 30_000
+    history = []
+    for i in range(40):
+        history += [{"role": "user", "content": f"question {i}: " + "ä" * 300},
+                    {"role": "assistant", "content": f"reply {i}: " + "ö" * 600}]
+    history.append({"role": "user", "content": "the last question"})
+    fitted = fit_request("system " + "ü" * 2_000, history, limit)
+    assert request_bytes(fitted.messages) <= limit
+    assert fitted.messages[-1]["content"] == "the last question" and fitted.turns_left_out > 0
+    assert fitted.messages[1]["content"].startswith("question ")  # whole turns go, oldest first
+    assert not fitted.system_shortened
+
+    fitted = fit_request("ü" * 100_000, history[-1:], limit)  # 6 bytes a character, escaped
+    assert request_bytes(fitted.messages) <= limit and fitted.system_shortened
+    assert fitted.messages[0]["content"].endswith("(the rest left out: request limit)")
+
+    with pytest.raises(ValueError, match="the question alone"):
+        fit_request("system", [{"role": "user", "content": "x" * 40_000}], limit)
+
+
+def test_the_request_limit_is_a_setting(clean_env, tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("[llm]\nmax_request_bytes = 300_000\n\n[llm.small]\nurl = \"u\"\nmax_request_bytes = 50000\n")
+    settings = llm.load_settings(str(path))
+    assert settings.get("claude").max_request_bytes == 300_000 and settings.get("small").max_request_bytes == 50_000
+    assert llm.load_settings(str(tmp_path / "none.toml")).get("claude").max_request_bytes == 300_000
+    path.write_text("[llm]\nmax_request_bytes = 500\n")
+    with pytest.raises(llm.LLMError, match="at least 10000"):
+        llm.load_settings(str(path))
 
 
 def test_only_python_code_blocks_are_taken():
@@ -458,6 +600,56 @@ key = "sk-ant-test"
             assert chat.model == "claude-sonnet-5-5"
             sent = FakeClaude.requests[-1]["body"]["messages"]
             assert [m["content"] for m in sent] == ["first", REPLY, "second"]
+
+    asyncio.run(run())
+
+
+def test_selecting_copying_and_pasting_in_the_chat(server, tmp_path):
+    from textual import events
+
+    from tallynote.app import PandasEdit
+    from tallynote.chatpanel import ChatPanel, Reply
+
+    async def run():
+        app = PandasEdit(str(tmp_path / "nb.py"))
+        notes = []
+        app.notify = lambda message, **kw: notes.append(message)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.press("f6", *"first", "enter")
+            chat = app.query_one(ChatPanel)
+            for _ in range(200):
+                if chat.replies:
+                    break
+                await pilot.pause(0.05)
+            await pilot.pause(0.2)
+            reply = chat.query(Reply).last()  # a reply can be selected with the mouse, and copied
+            end = (reply.region.width - 1, reply.region.height - 1)
+            await pilot.mouse_down(reply, offset=(0, 0))
+            await pilot.hover(reply, offset=end)
+            await pilot.mouse_up(reply, offset=end)
+            await pilot.press("ctrl+c")
+            assert app.clipboard.startswith("Filter it like this:") and "big = orders[orders.amount > 100]" in app.clipboard
+            assert notes[-1].startswith("Copied ")
+            actions = [w for w in chat.log_view.children if "actions" in w.classes][-1]
+            await pilot.click(actions, offset=(2, 0))  # "▸ copy": the whole reply, as written
+            assert app.clipboard == REPLY
+
+            chat.log_view.focus()  # a paste goes into the question, with all its lines
+            await pilot.pause()
+            chat.log_view.post_message(events.Paste("Traceback:\nKeyError: 'amount'"))
+            await pilot.pause()
+            assert chat.input.text == "Traceback:\nKeyError: 'amount'" and app.focused is chat.input
+            chat.input.post_message(events.Paste("\nmore"))  # a paste in the input, taken once
+            await pilot.pause()
+            await pilot.press("alt+enter", *"why?")  # a new line, not a run of the cell
+            assert chat.input.text == "Traceback:\nKeyError: 'amount'\nmore\nwhy?"
+            await pilot.press("enter")
+            for _ in range(200):
+                if len(chat.replies) == 2:
+                    break
+                await pilot.pause(0.05)
+            assert FakeModel.requests[-1]["body"]["messages"][-1]["content"] == "Traceback:\nKeyError: 'amount'\nmore\nwhy?"
+            assert chat.input.text == ""
 
     asyncio.run(run())
 

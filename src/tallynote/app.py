@@ -27,7 +27,7 @@ from . import indent, pairs
 from .client import KernelClient, KernelError, find_python
 from .calltip import CallSite, call_sites, format_call
 from .context import expr_before, lex
-from .chatpanel import ChatPanel
+from .chatpanel import ChatInput, ChatPanel
 from .dialogs import FileNameDialog, QuitDialog, ReplaceDialog
 from .history import (CellState, DeleteCell, History, InsertCell, JoinCells, Operation, ReplaceTexts,
                       SplitCell, join_texts, split_text)
@@ -1293,6 +1293,9 @@ class PandasEdit(App):
         self.run_worker(self.run_cell(cell), group="run")
 
     async def action_run_insert(self) -> None:
+        if isinstance(self.focused, ChatInput):  # Alt+Enter: a new line in a chat question
+            self.focused.new_line()
+            return
         cell = self.current()
         if cell is None:
             return
@@ -1539,8 +1542,10 @@ class PandasEdit(App):
             await self.action_run(False)
 
     async def action_shift_enter(self) -> None:
-        """Run ▸ next in a cell; previous match in the find bar."""
-        if self._in_search_bar():
+        """Run ▸ next in a cell; previous match in the find bar; a new line in a chat question."""
+        if isinstance(self.focused, ChatInput):
+            self.focused.new_line()
+        elif self._in_search_bar():
             self.query_one(SearchBar).action_step(-1)
         else:
             await self.action_run(True)
@@ -1699,7 +1704,7 @@ class PandasEdit(App):
             cfg = chat.current()
         except llm.LLMError:
             cfg = None
-        ctx = await self.chat_context(cfg.context_tokens if cfg else 6000, chat.sharing(cfg))
+        ctx = await self.chat_context(chat.budget_tokens(cfg), chat.sharing(cfg))
         if not chat.display:
             self.action_chat()
         chat.note(f"What a question carries now ({ctx.summary()}):\n\n{ctx.text}")
@@ -1734,6 +1739,10 @@ class PandasEdit(App):
                     table = None
             output = output_text(cell.outcome, table)
         return build_context(schemas, self.sources(), cells.index(cell), error, budget_tokens, output)
+
+    def action_chat_copy(self, n: int) -> None:
+        """"▸ copy" under a reply: the whole reply to the clipboard."""
+        self.query_one(ChatPanel).copy_reply(n)
 
     async def action_chat_insert(self, n: int) -> None:
         """F7 (or the link under a reply): its code blocks become new cells below the cell edited last."""

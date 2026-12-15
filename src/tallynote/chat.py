@@ -5,8 +5,9 @@ Pure functions, so they are easy to test; `chatpanel.py` puts them on the screen
 
 from __future__ import annotations
 
+import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 CHARS_PER_TOKEN = 4  # a rough rule for English and code; only used to keep requests in budget
 
@@ -22,6 +23,11 @@ cells and the DataFrames that exist in its kernel are listed below.
 
 
 OUTPUT_ROWS = 20  # rows of an output table that go to the model, when output is shared
+# Parts that once went whole, held to the budget: the first frame takes at most half of it,
+# the error a quarter; the cell being edited what is left. Each keeps at least this much.
+MIN_CELL_CHARS = 1000
+MIN_ERROR_CHARS = 500
+REQUEST_SLACK = 2000  # bytes kept free for what goes along with the messages: model, options
 
 
 @dataclass
@@ -32,6 +38,7 @@ class Context:
     cells: int  # how many cells were included
     cells_left_out: int
     output: str = ""  # "", "shared", "cut" (shortened to the budget) or "none" (shared, but there is none)
+    shortened: list[str] = field(default_factory=list)  # parts cut to the budget, e.g. "the cell"
 
     @property
     def tokens(self) -> int:
@@ -41,15 +48,16 @@ class Context:
         parts = [f"{self.frames} frame{'s' * (self.frames != 1)}", f"{self.cells} cell{'s' * (self.cells != 1)}"]
         left = []
         if self.frames_left_out:
-            left.append(f"{self.frames_left_out} frames")
+            left.append(f"{self.frames_left_out} frame{'s' * (self.frames_left_out != 1)}")
         if self.cells_left_out:
-            left.append(f"{self.cells_left_out} cells")
+            left.append(f"{self.cells_left_out} cell{'s' * (self.cells_left_out != 1)}")
+        left.extend(self.shortened)
         if self.output == "shared":
             parts.append("its output")
         elif self.output == "cut":
             parts.append("its output, shortened")
         s = " · ".join(parts) + f" · ≈{self.tokens:,} tokens"
-        return s + (f" ({' and '.join(left)} left out: budget)" if left else "")
+        return s + (f" ({', '.join(left)} left out: budget)" if left else "")
 
 
 def describe_frame(census: dict) -> str:
@@ -63,6 +71,21 @@ def describe_frame(census: dict) -> str:
             facts.append(c["top"])
         lines.append(f"  {c['name']}: " + " · ".join(facts))
     return "\n".join(lines)
+
+
+def _shorten_frame(census: dict, room: int) -> tuple[str, int]:
+    """A frame too big for the budget: its header and as many columns as fit; how many did not."""
+    lines = describe_frame(census).split("\n")
+    kept, used = [lines[0]], len(lines[0])
+    for line in lines[1:]:
+        if used + len(line) + 1 > room - 60:
+            break
+        kept.append(line)
+        used += len(line) + 1
+    more = len(lines) - len(kept)
+    if more:
+        kept.append(f"  … {more:,} more columns, left out")
+    return "\n".join(kept), more
 
 
 def output_text(outcome: dict | None, table: str | None = None) -> str:
@@ -101,18 +124,30 @@ def build_context(schemas: list[dict], cells: list[str], current: int | None, er
     order.
     """
     budget = budget_tokens * CHARS_PER_TOKEN - len(INSTRUCTIONS)
+    shortened = []
     frames = []
     for s in schemas:
         block = describe_frame(s)
-        if len(block) > budget and frames:
-            break
+        if len(block) > budget:
+            if frames:
+                break
+            block, more = _shorten_frame(s, budget // 2)  # the first frame, as much as fits
+            if more:
+                shortened.append(f"{more:,} columns of {s['name']}")
         frames.append(block)
         budget -= len(block) + 2
     order = list(range(len(cells)))
     if current is not None and 0 <= current < len(cells):
         order.sort(key=lambda i: abs(i - current))
     chosen: set[int] = set()
-    err = f"\nIts last run failed:\n{error.strip()}" if error and current is not None else ""
+    err = ""
+    if error and current is not None:
+        error = error.strip()
+        room = max(budget // 4, MIN_ERROR_CHARS)
+        if len(error) > room:  # the end of a traceback says the most
+            error = "… (start of the error left out)\n" + error[-room:]
+            shortened.append("most of the error")
+        err = f"\nIts last run failed:\n{error}"
     budget -= len(err)
     shared = ""
     if output is not None and current is not None:
@@ -124,10 +159,18 @@ def build_context(schemas: list[dict], cells: list[str], current: int | None, er
                 output, shared = output[:room] + "\n… (shortened)", "cut"
             err += f"\nWhat it showed when it last ran:\n{output.rstrip()}"
             budget -= len(output) + 40
+    text: dict[int, str] = {}
     for i in order:
         size = len(cells[i]) + 30
         if size > budget and chosen:
             continue
+        text[i] = cells[i].rstrip()
+        room = max(budget - 30, MIN_CELL_CHARS)
+        if not chosen and len(text[i]) > room:  # the first, nearest the cursor: its start
+            left = len(text[i]) - room
+            text[i] = text[i][:room] + f"\n# … ({left:,} more characters of this cell left out)"
+            shortened.append(f"{left:,} characters of cell {i + 1}")
+            size = len(text[i]) + 30
         chosen.add(i)
         budget -= size
     parts = [INSTRUCTIONS]
@@ -138,11 +181,51 @@ def build_context(schemas: list[dict], cells: list[str], current: int | None, er
     listed = []
     for i in sorted(chosen):
         mark = " (the cell being edited)" if i == current else ""
-        listed.append(f"# %% cell {i + 1}{mark}\n{cells[i].rstrip()}" + (err if i == current else ""))
+        listed.append(f"# %% cell {i + 1}{mark}\n{text[i]}" + (err if i == current else ""))
     if listed:
         parts.append("## Notebook cells\n\n" + "\n\n".join(listed))
     return Context("\n\n".join(parts), len(frames), len(schemas) - len(frames), len(chosen),
-                   len(cells) - len(chosen), shared)
+                   len(cells) - len(chosen), shared, shortened)
+
+
+def request_bytes(messages: list[dict]) -> int:
+    """The messages' size in a request body: JSON with everything beyond ASCII escaped, as the
+    standard library client sends them; no less than the SDKs send."""
+    return len(json.dumps(messages).encode())
+
+
+@dataclass
+class Fitted:
+    messages: list[dict]
+    turns_left_out: int  # earlier questions, each with its reply, not sent
+    system_shortened: bool
+
+
+def fit_request(system: str, history: list[dict], limit: int) -> Fitted:
+    """The messages for a question, at most `limit` bytes with room for the rest of the request.
+
+    The oldest questions and replies go first, then the end of the system message. Raises
+    ValueError when the question alone is over the limit."""
+    limit -= REQUEST_SLACK
+    earlier, question = history[:-1], history[-1:]
+    turns = 0
+
+    def messages() -> list[dict]:
+        return [{"role": "system", "content": system}, *earlier, *question]
+
+    while request_bytes(messages()) > limit and earlier:
+        earlier = earlier[2:]  # a question and its reply
+        turns += 1
+    full, keep = system, len(system)
+    while (size := request_bytes(messages())) > limit:
+        if not system:
+            raise ValueError(f"the question alone is {size - REQUEST_SLACK:,} bytes")
+        own = len(json.dumps(system).encode())  # what the system message takes, escaped
+        room = own - (size - limit) - 100
+        # Characters take 1 to 6 bytes each: cut in proportion, then measure again.
+        keep = min(int(keep * room / own), keep - 1) if room > 0 else 0
+        system = full[:keep] + "\n… (the rest left out: request limit)" if keep > 0 else ""
+    return Fitted(messages(), turns, system != full)
 
 
 _FENCE = re.compile(r"```[ \t]*(\w*)[^\n]*\n(.*?)```", re.DOTALL)

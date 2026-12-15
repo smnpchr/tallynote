@@ -41,6 +41,9 @@ tallynote = "tallynote.app:main"
 claude = [
     "anthropic>=2.20.0",
 ]
+openai = [
+    "openai>=3.68.0",
+]
 
 [build-system]
 requires = ["uv_build>=0.11.26,<0.12.0"]
