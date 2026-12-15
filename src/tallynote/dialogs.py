@@ -1,4 +1,4 @@
-"""Modal dialogs: unsaved changes on quit, asking for a file name, replacing a cell."""
+"""Modal dialogs: unsaved changes on quit, asking for a file name, replacing a cell, renaming."""
 
 from __future__ import annotations
 
@@ -137,3 +137,53 @@ def diff_text(old: str, new: str) -> Text:
         style = "green" if line.startswith("+") else "red" if line.startswith("-") else "cyan" if line.startswith("@@") else ""
         out.append(line + "\n", style=style)
     return out if lines else Text("(no change)", style="dim")
+
+
+class RenameDialog(ModalScreen[str | None]):
+    """Asks for a name's new name. Returns it, or None.
+
+    `check(new)` says why a name cannot be used (an error), or that it already names
+    something (a warning: Enter again renames anyway), or None.
+    """
+
+    DEFAULT_CSS = DIALOG_CSS.format(name="RenameDialog") + """
+    RenameDialog #message { margin-bottom: 1; }
+    """
+    BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
+
+    def __init__(self, old: str, where: str, check) -> None:
+        super().__init__()
+        self.old, self.where, self.check = old, where, check
+        self._warned: str | None = None  # the name the warning was shown for
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(Text(f"Rename {self.old} · {self.where}"), classes="title")
+            yield Input(self.old, id="name")
+            yield Static(id="message")
+            yield Static(Text("⏎ rename · Esc cancel · Ctrl+Z undoes it afterwards", style="dim"))
+
+    def on_mount(self) -> None:
+        name = self.query_one("#name", Input)
+        name.focus()
+        name.action_select_all()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self._warned = None
+        self.query_one("#message", Static).update("")
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        new = event.value.strip()
+        problem = self.check(new)
+        if problem is None or (problem[0] == "warning" and self._warned == new):
+            self.dismiss(new)
+            return
+        severity, text = problem
+        if severity == "warning":
+            self._warned = new
+            text += "; ⏎ again renames anyway"
+        self.query_one("#message", Static).update(Text(text, style="yellow" if severity == "warning" else "red"))
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)

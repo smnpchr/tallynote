@@ -23,12 +23,12 @@ from textual.widgets import Footer, Header, Static, TextArea
 from textual.widgets.text_area import Selection
 
 from . import cells as cellfile
-from . import indent, pairs
+from . import indent, pairs, rename
 from .client import KernelClient, KernelError, find_python
 from .calltip import CallSite, call_sites, format_call
 from .context import expr_before, lex
 from .chatpanel import ChatInput, ChatPanel
-from .dialogs import FileNameDialog, QuitDialog, ReplaceDialog
+from .dialogs import FileNameDialog, QuitDialog, RenameDialog, ReplaceDialog
 from .history import (CellState, DeleteCell, History, InsertCell, JoinCells, Operation, ReplaceTexts,
                       SplitCell, join_texts, split_text)
 from .protocol import Completion, KernelGone
@@ -947,6 +947,7 @@ class PandasEdit(App):
         Binding("f2", "census", "Census", priority=True),
         Binding("f3", "why", "Why empty", priority=True),
         Binding("f6", "chat", "Chat", priority=True),
+        Binding("shift+f6", "rename", "Rename", priority=True, show=False),
         Binding("f7", "chat_insert(-1)", "Insert chat code", priority=True, show=False),
         Binding("shift+f7", "chat_replace(-1)", "Replace cell with chat code", priority=True, show=False),
         Binding("ctrl+n", "new_cell", "New cell", priority=True),
@@ -1459,6 +1460,8 @@ class PandasEdit(App):
         yield SystemCommand(f"Line numbers {state}", "Show or hide the line numbers of every cell",
                             self.action_toggle_line_numbers)
         if self.current() is not None:
+            yield SystemCommand("Rename", "Shift+F6: the variable, function, class or parameter at the cursor, "
+                                "in every cell", self.action_rename)
             yield SystemCommand("Split cell at cursor", "F9", self.action_split_cell)
             yield SystemCommand("Join with the cell below", "F10", self.action_join_cell)
         if self.history.redo_stack:
@@ -1517,6 +1520,53 @@ class PandasEdit(App):
             return notebook.mount(new, before=first) if first else notebook.mount(new)
         self.cell_list.insert(self.cell_list.index(after) + 1, new)
         return notebook.mount(new, after=after)
+
+    def action_rename(self) -> None:
+        """Shift+F6: rename the name at the cursor wherever it means the same thing, in every cell."""
+        area = self.focused if isinstance(self.focused, CodeArea) else None
+        if area is None:
+            return
+        self.query_one(CompletionMenu).hide()
+        self.run_worker(self._rename(area), group="rename", exclusive=True)
+
+    async def _rename(self, area: CodeArea) -> None:
+        cell = area.cell
+        texts, before = self.sources(), self.snapshot()
+        index = self.cells().index(cell)
+        row, col = area.cursor_location
+        target = await asyncio.to_thread(rename.find, texts, index, row, col)
+        if target.error:
+            self.notify(f"Cannot rename: {target.error}", severity="warning")
+            return
+        if self.snapshot() != before:
+            return  # typed on while Jedi was looking: its places are stale
+
+        def check(new: str) -> tuple[str, str] | None:
+            if problem := rename.check_name(new, target.name):
+                return "error", problem
+            if rename.in_use(texts, new):
+                return "warning", f"{new} is used in the notebook already"
+            return None
+
+        def done(new: str | None) -> None:
+            if not new or self.snapshot() != before:
+                return
+            ids = [c.uid for c in self.cells()]
+            op = ReplaceTexts(f"rename {target.name} → {new}", before)
+            for i, (old, text) in enumerate(zip(texts, rename.apply(texts, target, new))):
+                if text != old:
+                    self.set_cell_text(ids[i], text)
+                    op.changes.append((ids[i], old, text))
+            if not op.changes:
+                return
+            self.record(op)
+            area.cursor_location = (row, rename.moved_column(target, new, index, row, col))
+            area.focus()
+            ran = any(c.count is not None for c in self.cells())
+            self.notify(f"Renamed {target.name} → {new}: {target.describe()} · Ctrl+Z undoes"
+                        + (" · run the cells again for the kernel to know it" if ran else ""))
+
+        self.push_screen(RenameDialog(target.name, target.describe(), check), done)
 
     def action_focus_cell(self, delta: int) -> None:
         cells = self.cells()

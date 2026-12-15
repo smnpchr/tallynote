@@ -219,10 +219,22 @@ lists of line items, tags and status events, and dicts for customer and shipping
 Its last cell lists questions from easy to hard; `samples/shop_answers.py` holds
 reference answers, outside the notebook so the chat does not see them. The conversation lives only as long as the session.
 
+## Rename (Shift+F6)
+
+Shift+F6 renames the variable, function, class, parameter or attribute at the cursor
+in every cell where it means the same thing; "Rename" in the command palette does too.
+The cells are read as one module by Jedi, without running anything: a function's local
+`total` is kept apart from a global `total`, a parameter's keyword arguments
+(`top(frame, n=5)`) go along with it, and strings and comments stay as they are. A name
+defined outside the notebook (`read_csv`, `print`, `import os`) is not renamed; an alias
+of one (`import pandas as pd`) is. If the new name is already used in the notebook, the
+dialog says so first; Enter again renames anyway. Ctrl+Z undoes the whole rename. The
+kernel still knows the old name until the cells run again.
+
 ## Undo
 
 Each cell keeps its own history of typing, up to 50 steps. Deleting or
-inserting, splitting and joining cells, and a replace-all across cells, go into one history for the
+inserting, splitting and joining cells, and a replace-all or a rename across cells, go into one history for the
 whole notebook. Ctrl+Z undoes such a cell operation if nothing changed since it,
 or if the current cell has no typing left to undo. A deleted cell comes back in
 its place, with its output. Otherwise Ctrl+Z undoes typing in the current cell.
@@ -255,6 +267,7 @@ The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
 | F2 | census of the frame under the cursor (otherwise all frames) |
 | F3 | why is this expression empty |
 | F6 | chat with a model about the notebook; F6 again goes back to the code and into the chat |
+| Shift+F6 | rename the name at the cursor in every cell |
 | F7, Shift+F7 | insert the latest chat reply's code as cells below, replace the cell with it |
 | Ctrl+N, F8 | new cell below, delete cell |
 | F9, F10 | split the cell at the cursor, join the cell below into this one |
@@ -288,6 +301,7 @@ fallback key.
 | `indent.py` | indentation for Enter, Backspace, Tab and `else:`, from incomplete code |
 | `pairs.py` | brackets and quotes that close themselves: when to pair, step over, delete or wrap |
 | `history.py` | undo/redo of cell operations, by stable cell id |
+| `rename.py` | renaming a name across cells, by Jedi's references |
 | `search.py`, `searchbar.py` | matching and replacing across cells; the find bar |
 | `client.py` | editor side: picks the interpreter, starts the kernel, sends requests |
 | `protocol.py` | length-prefixed JSON over the kernel's pipes; standard library only |
