@@ -385,22 +385,21 @@ def test_comment_key_is_in_the_key_help_and_the_palette(tmp_path):
         commands = {c.title: c for c in app.get_system_commands(app.screen)}
         commands["Comment / uncomment"].callback()
         assert area.text == "# a = 1"
-        assert "Hide key help" in commands
 
     drive(str(tmp_path / "nb.py"), script)
 
 
-def test_f12_hides_and_shows_the_key_help(tmp_path):
-    from textual.widgets import Footer
+def test_f12_shows_and_hides_the_keys_panel(tmp_path):
+    from textual.widgets import Footer, HelpPanel
 
     async def script(app, pilot):
-        footer = app.query_one(Footer)
-        assert footer.display
+        area = app.cells()[0].area
         await pilot.press("f12")
-        assert not footer.display
-        assert "Show key help" in {c.title for c in app.get_system_commands(app.screen)}
+        assert app.screen.query(HelpPanel)
+        assert app.focused is area  # still typing in the cell
+        assert app.query_one(Footer).display  # the bottom line stays
         await pilot.press("f12")
-        assert footer.display
+        assert not app.screen.query(HelpPanel)
 
     drive(str(tmp_path / "nb.py"), script)
 
