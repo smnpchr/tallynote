@@ -160,3 +160,45 @@ def test_help_documents_methods_properties_and_data(kernel):
     assert ask("pd.read_csv")["title"] == "pandas.read_csv"
     assert ask("orders.nope", "orders")["title"] == "pandas.DataFrame"  # falls back to the receiver
     assert ask('orders.to_csv("x.csv").sum') is None or not os.path.exists(os.path.join(SAMPLES, "x.csv"))
+
+
+def test_output_arrives_while_the_cell_still_runs(kernel):
+    code = "import time\nfor i in range(3):\n    print(i, flush=True)\n    time.sleep(0.4)"
+    seen = []
+    started = time.monotonic()
+    r = kernel.request("run", on_output=lambda text: seen.append((time.monotonic() - started, text)),
+                       code=code, sources=[])
+    assert r["stdout"] == "0\n1\n2\n"
+    assert "".join(text for _, text in seen) == "0\n1\n2\n"
+    assert seen[0][0] < 0.3  # the first line long before the cell's 1.2 s are up
+
+
+def test_text_without_a_newline_still_arrives_soon(kernel):
+    seen = []
+    started = time.monotonic()
+    r = kernel.request("run", on_output=lambda text: seen.append((time.monotonic() - started, text)),
+                       code="import time\nprint('loading', end='')\ntime.sleep(1)", sources=[])
+    assert seen == [(seen[0][0], "loading")] and seen[0][0] < 0.6
+    assert r["stdout"] == "loading"
+
+
+def test_a_logging_handler_from_an_earlier_cell_still_shows_in_later_cells(kernel):
+    first = run(kernel, "import logging\nlogging.basicConfig(level=logging.INFO, format='%(message)s')\n"
+                        "log = logging.getLogger('demo')\nlog.info('one')")
+    assert first["stdout"] == "one\n"
+    assert run(kernel, "log.info('two')")["stdout"] == "two\n"
+    assert run(kernel, "log.warning('three'); 5")["stdout"] == "three\n"
+
+
+def test_output_from_a_thread_after_its_cell_ended_is_not_lost(kernel):
+    run(kernel, "import threading, time\n"
+                "threading.Thread(target=lambda: (time.sleep(0.3), print('late'))).start()")
+    time.sleep(0.6)
+    assert "late" in kernel.drain_stderr()
+
+
+def test_interrupting_a_cell_that_prints_a_lot_keeps_the_protocol(kernel):
+    threading.Timer(0.3, kernel.interrupt).start()
+    r = kernel.request("run", on_output=lambda text: None, code="while True: print('x' * 50)", sources=[])
+    assert "KeyboardInterrupt" in r["error"]
+    assert run(kernel, "6")["display"]["text"] == "6"

@@ -11,6 +11,7 @@ import dataclasses
 import os
 import signal
 import sys
+import threading
 import time
 import traceback
 from typing import Any, BinaryIO
@@ -20,8 +21,12 @@ from .protocol import KernelGone, receive, send
 
 
 class Service:
-    def __init__(self) -> None:
-        self.kernel = Kernel()
+    def __init__(self, proto_out: BinaryIO | None = None) -> None:
+        self.proto_out = proto_out
+        self._send_lock = threading.Lock()
+        self._sending = False  # the main thread is writing a message: an interrupt must wait
+        self._interrupted = False
+        self.kernel = Kernel(on_output=self.stream if proto_out is not None else None)
         self.executing = False
         self.shown: dict[Any, Any] = {}  # per cell: the frame its output shows, for scrolling it
         try:
@@ -212,9 +217,32 @@ class Service:
 
     # -- loop ----------------------------------------------------------------------------
 
+    def send(self, message: dict[str, Any]) -> None:
+        """Write one message whole: from any thread, and never cut by an interrupt."""
+        main = threading.current_thread() is threading.main_thread()
+        with self._send_lock:
+            if main:
+                self._sending = True
+            try:
+                send(self.proto_out, message)
+            finally:
+                if main:
+                    self._sending = False
+        if main and self._interrupted:
+            self._interrupted = False
+            if self.executing:
+                raise KeyboardInterrupt
+
+    def stream(self, text: str) -> None:
+        """A running cell's output, sent ahead of its answer: the editor shows it as it comes."""
+        self.send({"stream": text})
+
     def on_sigint(self, signum: int, frame: Any) -> None:
         """Interrupt a running cell; ignore the signal when idle."""
         if self.executing:
+            if self._sending:  # half a message would break the protocol: interrupt right after it
+                self._interrupted = True
+                return
             raise KeyboardInterrupt
 
     def schemas(self, sources: list[str]) -> list[dict[str, Any]]:
@@ -226,7 +254,7 @@ class Service:
 
 
 def main(proto_in: BinaryIO, proto_out: BinaryIO) -> None:
-    service = Service()
+    service = Service(proto_out)
     signal.signal(signal.SIGINT, service.on_sigint)
     handlers = {
         "hello": service.hello,
@@ -248,7 +276,7 @@ def main(proto_in: BinaryIO, proto_out: BinaryIO) -> None:
             return  # the editor went away
         op = msg.get("op")
         if op == "shutdown":
-            send(proto_out, {"ok": True, "result": None})
+            service.send({"ok": True, "result": None})
             return
         try:
             result = handlers[op](**msg.get("args", {}))
@@ -257,4 +285,5 @@ def main(proto_in: BinaryIO, proto_out: BinaryIO) -> None:
             reply = {"ok": False, "error": "KeyboardInterrupt"}
         except Exception as e:  # noqa: BLE001 — reported to the editor, the kernel stays up
             reply = {"ok": False, "error": "".join(traceback.format_exception_only(type(e), e)).strip()}
-        send(proto_out, reply)
+        service._interrupted = False
+        service.send(reply)
