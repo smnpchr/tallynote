@@ -205,7 +205,9 @@ def _short_label(v: Any) -> str:
 
 def _jedi(text: str, resolver: Resolver, line: int, column: int, ctx: Context, skip: set[str]) -> list[Completion]:
     try:
-        import jedi
+        from .jedicache import load
+
+        jedi = load()
 
         script = jedi.Interpreter(text, [resolver.namespace])
         out = []
