@@ -312,7 +312,7 @@ The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
 | Ctrl+O, Ctrl+W | open a file in a new tab, close the tab (Ctrl+Backspace still deletes a word) |
 | Ctrl+B | into the file tree, or from it hide it; in the tree: Enter opens, Backspace goes up, Esc back to the code |
 | Ctrl+PgDn / Alt+→, Ctrl+PgUp / Alt+← | next, previous tab |
-| F12 | hide the key help at the bottom, or show it again |
+| F12 | show the keys and help panel ("Keys" in the command palette), or hide it again |
 
 Typing the `:` of `else:`, `elif …:`, `except …:` or `finally:` moves the line under
 its `if` or `try`. Line numbers count per cell, as tracebacks do (`<cell 3>`, line 2);

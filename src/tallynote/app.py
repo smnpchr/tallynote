@@ -1174,7 +1174,7 @@ class PandasEdit(App):
         Binding("ctrl+pageup,alt+left", "switch_tab(-1)", "Previous tab", priority=True, show=False),
         Binding("ctrl+s", "save", "Save", priority=True),
         Binding("ctrl+q", "quit", "Quit", priority=True),
-        Binding("f12", "toggle_keys", "Hide keys", priority=True, show=False),
+        Binding("f12", "toggle_keys", "Keys", priority=True, show=False),
         Binding("escape", "close_panel", "Close panel", show=False),
     ]
 
@@ -1877,8 +1877,6 @@ class PandasEdit(App):
         state = "off" if CodeArea.line_numbers else "on"
         yield SystemCommand(f"Line numbers {state}", "Show or hide the line numbers of every cell",
                             self.action_toggle_line_numbers)
-        keys = "Hide" if self.query_one(Footer).display else "Show"
-        yield SystemCommand(f"{keys} key help", "F12: the keys at the bottom of the screen", self.action_toggle_keys)
         if isinstance(screen.focused, CodeArea):  # the screen under the palette
             yield SystemCommand("Comment / uncomment", "Ctrl+G or Ctrl+#: the line at the cursor or the "
                                 "selected lines", screen.focused.action_toggle_comment)
@@ -1893,9 +1891,11 @@ class PandasEdit(App):
                                 lambda: self._after_history("redone", *nb.history.redo(nb)))
 
     def action_toggle_keys(self) -> None:
-        """F12 hides the key help at the bottom, for one more line of code, or shows it again."""
-        footer = self.query_one(Footer)
-        footer.display = not footer.display
+        """F12 shows the keys and help panel (the palette's "Keys"), or hides it again."""
+        if self.screen.query("HelpPanel"):
+            self.action_hide_help_panel()
+        else:
+            self.action_show_help_panel()
 
     def action_toggle_line_numbers(self) -> None:
         CodeArea.line_numbers = not CodeArea.line_numbers
