@@ -167,7 +167,9 @@ class CodeArea(TextArea):
         Binding("ctrl+down", "step_down", "Output table, or next cell", show=False),
         Binding("ctrl+up", "step_up", "Previous output table, or previous cell", show=False),
         # Ctrl+/ is unreliable: terminals send it as Ctrl+_ (kitty keeps that for zooming out), or not
-        # at all where / needs Shift. Ctrl+# is what editors use for this on a German keyboard.
+        # at all where / needs Shift. Ctrl+# is what editors use for this on a German keyboard, but
+        # some terminals (Windows PowerShell) swallow it: Ctrl+G works on every layout and terminal.
+        Binding("ctrl+g", "toggle_comment", "Comment", key_display="^G/^#"),
         Binding("ctrl+number_sign", "toggle_comment", "Comment / uncomment", show=False),
         Binding("ctrl+k", "cut_line", "Cut line", show=False),  # as in nano, not Textual's "to line end"
     ]
@@ -193,7 +195,7 @@ class CodeArea(TextArea):
         self._cutting = False
 
     def action_toggle_comment(self) -> None:
-        """Ctrl+# comments out the cursor's line or the selected lines, or uncomments them."""
+        """Ctrl+G or Ctrl+# comments out the cursor's line or the selected lines, or uncomments them."""
         if self.read_only:
             return
         start, end = self.selection
@@ -1146,6 +1148,7 @@ class PandasEdit(App):
         Binding("ctrl+pageup,alt+left", "switch_tab(-1)", "Previous tab", priority=True, show=False),
         Binding("ctrl+s", "save", "Save", priority=True),
         Binding("ctrl+q", "quit", "Quit", priority=True),
+        Binding("f12", "toggle_keys", "Hide keys", priority=True, show=False),
         Binding("escape", "close_panel", "Close panel", show=False),
     ]
 
@@ -1836,6 +1839,11 @@ class PandasEdit(App):
         state = "off" if CodeArea.line_numbers else "on"
         yield SystemCommand(f"Line numbers {state}", "Show or hide the line numbers of every cell",
                             self.action_toggle_line_numbers)
+        keys = "Hide" if self.query_one(Footer).display else "Show"
+        yield SystemCommand(f"{keys} key help", "F12: the keys at the bottom of the screen", self.action_toggle_keys)
+        if isinstance(screen.focused, CodeArea):  # the screen under the palette
+            yield SystemCommand("Comment / uncomment", "Ctrl+G or Ctrl+#: the line at the cursor or the "
+                                "selected lines", screen.focused.action_toggle_comment)
         if self.current() is not None:
             yield SystemCommand("Rename", "Shift+F6: the variable, function, class or parameter at the cursor, "
                                 "in every cell", self.action_rename)
@@ -1845,6 +1853,11 @@ class PandasEdit(App):
             op = nb.history.redo_stack[-1]
             yield SystemCommand(f"Redo {op.label}", "Redo the last undone cell operation",
                                 lambda: self._after_history("redone", *nb.history.redo(nb)))
+
+    def action_toggle_keys(self) -> None:
+        """F12 hides the key help at the bottom, for one more line of code, or shows it again."""
+        footer = self.query_one(Footer)
+        footer.display = not footer.display
 
     def action_toggle_line_numbers(self) -> None:
         CodeArea.line_numbers = not CodeArea.line_numbers

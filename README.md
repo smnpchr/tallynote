@@ -285,7 +285,7 @@ The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
 | Enter | new line, indented: one level more after `:` or an open bracket, aligned inside brackets, one less after `return`, `pass`, … |
 | Tab, Shift+Tab | indent; with several lines selected, indent / dedent them |
 | Backspace in leading spaces | back to the previous indent level |
-| Ctrl+# | comment out the line or the selected lines; again to uncomment |
+| Ctrl+G / Ctrl+# | comment out the line or the selected lines; again to uncomment (Ctrl+G where the terminal swallows Ctrl+#, as Windows PowerShell does) |
 | Ctrl+K | cut the line, or the selected lines, as in nano: several in a row add up; Ctrl+V pastes them |
 | `(` `[` `{` `"` `'` | bring their closer along, unless something sticks to the cursor's right; typing the closer steps over it; Backspace in an empty pair deletes both; Enter between brackets puts the closer on its own line; over a selection, they wrap it |
 | Tab / Enter, Esc | accept, dismiss |
@@ -312,6 +312,7 @@ The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
 | Ctrl+O, Ctrl+W | open a file in a new tab, close the tab (Ctrl+Backspace still deletes a word) |
 | Ctrl+B | into the file tree, or from it hide it; in the tree: Enter opens, Backspace goes up, Esc back to the code |
 | Ctrl+PgDn / Alt+→, Ctrl+PgUp / Alt+← | next, previous tab |
+| F12 | hide the key help at the bottom, or show it again |
 
 Typing the `:` of `else:`, `elif …:`, `except …:` or `finally:` moves the line under
 its `if` or `try`. Line numbers count per cell, as tracebacks do (`<cell 3>`, line 2);
