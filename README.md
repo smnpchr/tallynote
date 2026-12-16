@@ -231,11 +231,30 @@ of one (`import pandas as pd`) is. If the new name is already used in the notebo
 dialog says so first; Enter again renames anyway. Ctrl+Z undoes the whole rename. The
 kernel still knows the old name until the cells run again.
 
+## Several files (Ctrl+O)
+
+Each open file has a tab above the cells. `tallynote a.py b.py` opens both; Ctrl+O
+opens another, typed (relative to the folder of the file shown) or picked from that
+folder's `.py` files. A name that does not exist yet starts a new notebook, written
+on Ctrl+S. Opening a file that is open already brings its tab to the front.
+
+Every tab is a notebook of its own: its own cells, its own undo history, and its own
+kernel, started with that file's interpreter (its `.venv`, as above). Variables in one
+file are not seen in another, a cell keeps running in its file's kernel while
+another tab is shown, and the tab says so with `▶`; `•` marks unsaved changes.
+F4, "Restart kernel", find and replace, rename and the chat all work on the tab shown.
+
+Ctrl+PgDn / Ctrl+PgUp (or Alt+→ / Alt+←) switch tabs, and the command palette lists
+"Switch to …" for each. Ctrl+W closes the tab and stops its kernel, asking first about
+unsaved changes; on the last tab it quits. Quitting asks about each tab with
+unsaved changes in turn. Many tabs scroll sideways; two files of the same name show
+their folder.
+
 ## Undo
 
 Each cell keeps its own history of typing, up to 50 steps. Deleting or
 inserting, splitting and joining cells, and a replace-all or a rename across cells, go into one history for the
-whole notebook. Ctrl+Z undoes such a cell operation if nothing changed since it,
+whole notebook (each tab has its own). Ctrl+Z undoes such a cell operation if nothing changed since it,
 or if the current cell has no typing left to undo. A deleted cell comes back in
 its place, with its output. Otherwise Ctrl+Z undoes typing in the current cell.
 The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
@@ -276,7 +295,9 @@ The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
 | in the find bar: Enter / ↓, Shift+Enter / ↑ | next, previous match (wraps around) |
 | in the replace field: Enter, Ctrl+Enter / Ctrl+J | replace this match and go on, replace all |
 | in the find field: → at the end, ← at the start | next / previous mode: text, match case, whole word, regex (`\1` in the replacement) |
-| Ctrl+S, Ctrl+Q | save (asks for a name if untitled), quit (asks first if there are unsaved changes) |
+| Ctrl+S, Ctrl+Q | save (asks for a name if untitled), quit (asks first about each tab with unsaved changes) |
+| Ctrl+O, Ctrl+W | open a file in a new tab, close the tab (Ctrl+Backspace still deletes a word) |
+| Ctrl+PgDn / Alt+→, Ctrl+PgUp / Alt+← | next, previous tab |
 
 Typing the `:` of `else:`, `elif …:`, `except …:` or `finally:` moves the line under
 its `if` or `try`. Line numbers count per cell, as tracebacks do (`<cell 3>`, line 2);

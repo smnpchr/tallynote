@@ -19,7 +19,7 @@ from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.message import Message
 from textual.widget import Widget
-from textual.widgets import Footer, Header, Static, TextArea
+from textual.widgets import ContentSwitcher, Footer, Header, Static, Tab, Tabs, TextArea
 from textual.widgets.text_area import Selection
 
 from . import cells as cellfile
@@ -28,7 +28,7 @@ from .client import KernelClient, KernelError, find_python
 from .calltip import CallSite, call_sites, format_call
 from .context import expr_before, lex
 from .chatpanel import ChatInput, ChatPanel
-from .dialogs import FileNameDialog, QuitDialog, RenameDialog, ReplaceDialog
+from .dialogs import FileNameDialog, OpenDialog, QuitDialog, RenameDialog, ReplaceDialog
 from .history import (CellState, DeleteCell, History, InsertCell, JoinCells, Operation, ReplaceTexts,
                       SplitCell, join_texts, split_text)
 from .protocol import Completion, KernelGone
@@ -224,7 +224,7 @@ class CodeArea(TextArea):
 
     def action_step_up(self) -> None:
         """Ctrl+↑, the reverse: into the previous cell's table if it scrolls, else to the previous cell."""
-        cells = self.app.cells()  # type: ignore[attr-defined]
+        cells = self.notebook.cells()
         i = cells.index(self.cell)
         if i == 0:
             return
@@ -254,6 +254,10 @@ class CodeArea(TextArea):
     @property
     def cell(self) -> "Cell":
         return self.parent  # type: ignore[return-value]
+
+    @property
+    def notebook(self) -> "Notebook":
+        return self.cell.notebook
 
     # navigation: up/down drive the menu, or leave the cell at its edges
     def action_cursor_up(self, select: bool = False) -> None:
@@ -413,7 +417,7 @@ class CodeArea(TextArea):
         self.border_subtitle = ""  # the type hint belongs to the cell being edited
 
     def on_focus(self) -> None:
-        self.app.last_area = self  # type: ignore[attr-defined]  # where chat code goes
+        self.notebook.last_area = self  # where chat code goes
 
 
 class Output(Static):
@@ -580,14 +584,14 @@ class Output(Static):
             self.run_worker(self._fetch(), group="rows")
 
     async def _fetch(self) -> None:
-        app: PandasEdit = self.app  # type: ignore[assignment]
+        nb = self.cell.notebook  # the kernel of this cell's file, whichever tab is shown meanwhile
         while self.want is not None and self.frame is not None:
             want = self.want
-            if not app.kernel.alive or app.cell_running:
+            if not nb.kernel.alive or nb.cell_running:
                 self.notice = "kernel busy: scrolling waits for the running cell"
                 break
             try:
-                r = await asyncio.to_thread(app.kernel.request, "rows", key=self.cell.uid, start=want,
+                r = await asyncio.to_thread(nb.kernel.request, "rows", key=self.cell.uid, start=want,
                                             count=len(self.frame["rows"]))
             except (KernelError, KernelGone):
                 r = None
@@ -618,6 +622,7 @@ class Cell(Vertical):
     def __init__(self, source: cellfile.CellSource, uid: int | None = None) -> None:
         super().__init__()
         self.uid = uid if uid is not None else next(Cell._ids)
+        self.notebook: Notebook = None  # type: ignore[assignment]  # set by the notebook it is mounted in
         self.title = source.title
         self.count: int | None = None
         self.outcome: dict | None = None  # the last run's answer from the kernel
@@ -772,6 +777,176 @@ def visible_columns(d: dict, widths: dict[int, int], first: int, width: int | No
         used += w
         end += 1
     return end
+
+
+# --- one open file -------------------------------------------------------------------
+
+
+class Notebook(VerticalScroll):
+    """One open file, shown in its own tab: its cells, its undo history and its own kernel.
+
+    Files never share state: a cell runs in the kernel of its own file, Ctrl+Z undoes what
+    was done in this file only, and the signatures known for hints are this kernel's.
+    """
+
+    DEFAULT_CSS = """
+    Notebook { width: 1fr; height: 1fr; padding: 0 1; }
+    """
+
+    _ids = itertools.count(1)
+
+    def __init__(self, path: str | None, python: str | None = None) -> None:
+        """Reads `path` if it exists (OSError, UnicodeDecodeError if it cannot be read); a new file is made on save."""
+        self.number = next(Notebook._ids)
+        super().__init__(id=f"notebook-{self.number}", classes="notebook")
+        self.path = os.path.abspath(os.path.expanduser(path)) if path else None
+        self.base_dir = os.path.dirname(self.path) if self.path else os.getcwd()
+        text = ""
+        if self.path and os.path.exists(self.path):
+            with open(self.path, encoding="utf-8") as f:
+                text = f.read()
+        initial = cellfile.parse(text)
+        self.saved_text = cellfile.serialize(initial)  # what is on disk, as we would write it
+        self.kernel = KernelClient(find_python(self.path, python), self.base_dir)
+        self.kernel_gen = 0  # increases with every (re)start: tells a crash from a restart
+        self.kernel_lock = asyncio.Lock()
+        self.lock = asyncio.Lock()  # one cell runs at a time, per file
+        self.closed = False  # its tab was closed: nothing may start its kernel again
+        self.history = History()  # cell operations; typing is undone per cell by the editors
+        self.signatures: dict[str, dict | None] = {}  # callee → signature (None: has none); until a run
+        self.signatures_gen = 0
+        self.last_area: CodeArea | None = None  # the cell edited last: where chat code goes, where focus returns
+        self.cell_list = [Cell(s) for s in initial]
+        for c in self.cell_list:
+            c.notebook = self
+
+    def compose(self) -> ComposeResult:
+        yield from self.cell_list
+
+    @property
+    def tab_id(self) -> str:
+        return f"tab-{self.number}"
+
+    @property
+    def name(self) -> str:
+        return os.path.basename(self.path) if self.path else "untitled"
+
+    @property
+    def cell_running(self) -> bool:
+        return self.lock.locked()
+
+    def cells(self) -> list[Cell]:
+        """The cells in order. Kept by hand: removing a widget is asynchronous, a query may lag."""
+        return list(self.cell_list)
+
+    def sources(self) -> list[str]:
+        return [c.area.text for c in self.cell_list]
+
+    def notebook_text(self) -> str:
+        return cellfile.serialize([c.source() for c in self.cell_list])
+
+    @property
+    def dirty(self) -> bool:
+        """Unsaved changes: the notebook differs from what was last loaded or saved."""
+        return self.notebook_text() != self.saved_text
+
+    def focus_area(self) -> CodeArea:
+        """Where the cursor goes when this tab is shown: the cell edited last, else the first."""
+        areas = [c.area for c in self.cell_list]
+        return self.last_area if self.last_area in areas else areas[0]
+
+    def forget_signatures(self) -> None:
+        """After a run or a restart names may be bound to other things; answers still on their way are stale."""
+        self.signatures = {}
+        self.signatures_gen += 1
+
+    # -- the kernel ----------------------------------------------------------------------
+
+    async def ensure_kernel(self) -> bool:
+        async with self.kernel_lock:
+            if self.closed:
+                return False
+            if self.kernel.alive:
+                return True
+            try:
+                await asyncio.to_thread(self.kernel.start)
+            except Exception as e:  # noqa: BLE001 — shown to the user
+                self.app.notify(f"The kernel of {self.name} did not start ({self.kernel.python}): {e}",
+                                severity="error", timeout=15)
+                return False
+            self.kernel_gen += 1
+            self.app.update_title(self)  # type: ignore[attr-defined]
+            return True
+
+    async def restart_kernel(self, announce: bool = True) -> None:
+        async with self.kernel_lock:
+            if self.closed:
+                return
+            self.kernel_gen += 1
+            self.forget_signatures()
+            try:
+                await asyncio.to_thread(self.kernel.restart)
+            except Exception as e:  # noqa: BLE001
+                self.app.notify(f"The kernel did not start: {e}", severity="error", timeout=15)
+            self.app.update_title(self)  # type: ignore[attr-defined]
+            for c in self.cell_list:
+                c.count = None  # the old counts referred to the old kernel
+                c.update_header()
+        if announce:
+            self.app.notify(f"Kernel of {self.name} restarted: variables are gone")
+
+    def close_kernel(self) -> None:
+        self.closed = True
+        self.kernel_gen += 1  # a cell still running learns that this was no crash
+        self.kernel.close()
+
+    # -- the Notebook protocol of history.py ---------------------------------------------
+
+    def cell_ids(self) -> list[int]:
+        return [c.uid for c in self.cell_list]
+
+    def cell(self, cid: int) -> Cell:
+        return next(c for c in self.cell_list if c.uid == cid)
+
+    def cell_state(self, cid: int) -> CellState:
+        c = self.cell(cid)
+        return CellState(c.area.text, c.title, c.outcome, c.count)
+
+    def cell_text(self, cid: int) -> str:
+        return self.cell(cid).area.text
+
+    def set_cell_text(self, cid: int, text: str) -> None:
+        area = self.cell(cid).area
+        area.replace(text, (0, 0), area.location_of(len(area.text)))
+
+    def insert_cell(self, cid: int, state: CellState, after: int | None) -> None:
+        new = Cell(cellfile.CellSource(state.code, state.title), uid=cid)
+        new.outcome, new.count = state.outcome, state.count
+        self.mount_cell(new, after=self.cell(after) if after is not None else None)
+        self.call_after_refresh(new.area.focus)
+        self.call_after_refresh(new.scroll_visible)
+
+    def remove_cell(self, cid: int) -> None:
+        cell = self.cell(cid)
+        i = self.cell_list.index(cell)
+        self.cell_list.remove(cell)
+        focused = self.app.focused
+        if focused is not None and cell in focused.ancestors_with_self and self.cell_list:
+            self.cell_list[min(i, len(self.cell_list) - 1)].area.focus()
+        cell.remove()
+
+    def snapshot(self) -> str:
+        return self.notebook_text()
+
+    def mount_cell(self, new: Cell, after: Cell | None):
+        """Mount `new` after `after`, or first when None. Updates the cell list at once."""
+        new.notebook = self
+        if after is None:
+            first = self.cell_list[0] if self.cell_list else None
+            self.cell_list.insert(0, new)
+            return self.mount(new, before=first) if first else self.mount(new)
+        self.cell_list.insert(self.cell_list.index(after) + 1, new)
+        return self.mount(new, after=after)
 
 
 # --- help, census and why panel -------------------------------------------------------
@@ -931,7 +1106,8 @@ class PandasEdit(App):
     Screen { layers: base overlay; }
     #main { height: 1fr; }
     #main > Horizontal { height: 1fr; }
-    #notebook { width: 1fr; padding: 0 1; }
+    #files { width: 1fr; }
+    #notebooks { height: 1fr; }
     #panel { width: 45%; border-left: tall $panel-lighten-1; padding: 0 1; display: none; }
     """
 
@@ -960,36 +1136,41 @@ class PandasEdit(App):
         Binding("alt+down", "focus_cell(1)", "Next cell", show=False, priority=True),
         Binding("ctrl+z", "undo", "Undo", priority=True, show=False),
         Binding("ctrl+y,ctrl+shift+z", "redo", "Redo", priority=True, show=False),
+        Binding("ctrl+o", "open", "Open", priority=True),
+        # Ctrl+W deletes a word in Textual's editors; Ctrl+Backspace and Alt+Backspace still do
+        Binding("ctrl+w", "close_tab", "Close tab", priority=True, show=False),
+        Binding("ctrl+pagedown,alt+right", "switch_tab(1)", "Next tab", priority=True, show=False),
+        Binding("ctrl+pageup,alt+left", "switch_tab(-1)", "Previous tab", priority=True, show=False),
         Binding("ctrl+s", "save", "Save", priority=True),
         Binding("ctrl+q", "quit", "Quit", priority=True),
         Binding("escape", "close_panel", "Close panel", show=False),
     ]
 
-    def __init__(self, path: str | None, python: str | None = None) -> None:
+    def __init__(self, paths: str | list[str] | None = None, python: str | None = None) -> None:
         super().__init__()
-        self.path = path
-        self.base_dir = os.path.dirname(os.path.abspath(path)) if path else os.getcwd()
-        self.kernel = KernelClient(find_python(path, python), self.base_dir)
-        self.kernel_gen = 0  # increases with every (re)start: tells a crash from a restart
-        self._kernel_lock = asyncio.Lock()
-        self.lock = asyncio.Lock()  # one cell runs at a time
-        text = ""
-        if path and os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                text = f.read()
-        self.initial = cellfile.parse(text)
-        self.saved_text = cellfile.serialize(self.initial)  # what is on disk, as we would write it
-        self.history = History()  # cell operations; typing is undone per cell by the editors
-        self._signatures: dict[str, dict | None] = {}  # callee → signature (None: has none); until a run
+        if paths is None or isinstance(paths, str):
+            paths = [paths] if paths else []
+        unique: list[str | None] = []
+        for p in paths:  # the same file twice is one tab
+            if os.path.abspath(os.path.expanduser(p)) not in [os.path.abspath(os.path.expanduser(u or "")) for u in unique]:
+                unique.append(p)
+        self._paths = unique or [None]
+        self.python = python
+        self.notebooks: list[Notebook] = []  # in tab order
+        self._active: Notebook | None = None
+        self._quit_queue: list[Notebook] = []
 
     def compose(self) -> ComposeResult:
+        from textual.containers import Horizontal
+
+        self.notebooks = [Notebook(p, self.python) for p in self._paths]
+        self._active = self.notebooks[0]
         yield Header()
         with Vertical(id="main"):
-            from textual.containers import Horizontal
-
             with Horizontal():
-                self.cell_list = [Cell(s) for s in self.initial]
-                yield VerticalScroll(*self.cell_list, id="notebook")
+                with Vertical(id="files"):
+                    yield Tabs(*[Tab(self.tab_label(nb), id=nb.tab_id) for nb in self.notebooks], id="tabs")
+                    yield ContentSwitcher(*self.notebooks, id="notebooks", initial=self.notebooks[0].id)
                 yield VerticalScroll(Static(id="panel-body"), id="panel")
                 yield ChatPanel()
             yield SearchBar()
@@ -997,41 +1178,197 @@ class PandasEdit(App):
         yield CompletionMenu()
 
     def on_mount(self) -> None:
+        self.query_one(Tabs).can_focus = False  # the keys stay in the code; tabs switch by click or key
         self.update_title()
-        self.cells()[0].area.focus()
-        self.run_worker(self._ensure_kernel(), group="kernel")
+        self.notebook.cells()[0].area.focus()
+        for nb in self.notebooks:
+            self.run_worker(nb.ensure_kernel(), group="kernel")
 
     def on_unmount(self) -> None:
-        self.kernel.close()
+        self.close_kernels()
 
-    # -- helpers -----------------------------------------------------------------------
+    def close_kernels(self) -> None:
+        for nb in self.notebooks:
+            nb.kernel.close()
+
+    # -- the notebook shown --------------------------------------------------------------
+    # The rest of the app works on the file in the tab shown, or on the file of the cell at hand.
+
+    @property
+    def notebook(self) -> Notebook:
+        assert self._active is not None, "no notebook before compose"
+        return self._active
+
+    @property
+    def kernel(self) -> KernelClient:
+        return self.notebook.kernel
+
+    @property
+    def kernel_gen(self) -> int:
+        return self.notebook.kernel_gen
+
+    @property
+    def history(self) -> History:
+        return self.notebook.history
+
+    @property
+    def path(self) -> str | None:
+        return self.notebook.path
+
+    @property
+    def last_area(self) -> CodeArea | None:
+        return self.notebook.last_area
+
+    @property
+    def cell_running(self) -> bool:
+        return self.notebook.cell_running
+
+    @property
+    def dirty(self) -> bool:
+        return self.notebook.dirty
 
     def cells(self) -> list[Cell]:
-        """The cells in order. Kept by hand: removing a widget is asynchronous, a query may lag."""
-        return list(self.cell_list)
+        return self.notebook.cells()
 
     def sources(self) -> list[str]:
-        return [c.area.text for c in self.cells()]
+        return self.notebook.sources()
+
+    def snapshot(self) -> str:
+        return self.notebook.snapshot()
+
+    def notebook_text(self) -> str:
+        return self.notebook.notebook_text()
 
     def current(self) -> Cell | None:
         f = self.focused
         return f.parent if isinstance(f, (CodeArea, Output)) else None  # type: ignore[return-value]
 
-    def notebook_text(self) -> str:
-        return cellfile.serialize([c.source() for c in self.cells()])
+    # -- tabs ----------------------------------------------------------------------------
 
-    @property
-    def dirty(self) -> bool:
-        """Unsaved changes: the notebook differs from what was last loaded or saved."""
-        return self.notebook_text() != self.saved_text
+    TAB_NAME_MAX = 28
 
-    def update_title(self) -> None:
-        name = os.path.basename(self.path) if self.path else "untitled"
-        kernel = self.kernel.info.label() if self.kernel.info and self.kernel.alive else "no kernel"
-        self.sub_title = name + (" •" if self.dirty else "") + "  —  " + kernel
+    def tab_label(self, nb: Notebook) -> str:
+        """`shop.py •`: the file's name (with its folder if another tab has the same name), unsaved, running."""
+        name = nb.name
+        if nb.path and sum(1 for n in self.notebooks if n.path and n.name == name) > 1:
+            name = os.path.join(os.path.basename(os.path.dirname(nb.path)), name)
+        if len(name) > self.TAB_NAME_MAX:
+            name = "…" + name[-(self.TAB_NAME_MAX - 1):]
+        return name + (" •" if nb.dirty else "") + (" ▶" if nb.cell_running else "")
+
+    def update_title(self, nb: Notebook | None = None) -> None:
+        """The tab of `nb` (default: the one shown), and the header for the tab shown."""
+        nb = nb or self.notebook
+        if nb in self.notebooks:
+            tab = self.query_one(Tabs).get_tab(nb.tab_id)
+            label = self.tab_label(nb)
+            if tab is not None and tab.label_text != label:
+                tab.label = label
+        shown = self.notebook
+        kernel = shown.kernel.info.label() if shown.kernel.info and shown.kernel.alive else "no kernel"
+        self.sub_title = shown.name + (" •" if shown.dirty else "") + "  —  " + kernel
+
+    def update_tabs(self) -> None:
+        for nb in self.notebooks:
+            self.update_title(nb)
+
+    def show_notebook(self, nb: Notebook) -> None:
+        """Bring `nb`'s tab to the front; the switch itself happens on the tab's activation."""
+        tabs = self.query_one(Tabs)
+        if tabs.active == nb.tab_id:
+            nb.focus_area().focus()
+        else:
+            tabs.active = nb.tab_id
+
+    def on_tabs_tab_activated(self, event: Tabs.TabActivated) -> None:
+        nb = next((n for n in self.notebooks if n.tab_id == event.tab.id), None)
+        if nb is None or (nb is self._active and self.query_one("#notebooks", ContentSwitcher).current == nb.id):
+            return  # e.g. the first tab, activated as the strip mounts
+        self._active = nb
+        self.query_one("#notebooks", ContentSwitcher).current = nb.id
+        self.query_one(CompletionMenu).hide()
+        self.query_one("#panel").display = False  # help and census were about the other file
+        bar = self.query_one(SearchBar)
+        if bar.display:
+            bar.refresh_matches(jump=False)
+        self.update_title(nb)
+        if self.focused is None or not isinstance(self.focused, ChatInput):
+            self.call_after_refresh(lambda: nb.focus_area().focus() if nb is self._active else None)
+
+    def action_switch_tab(self, delta: int) -> None:
+        if len(self.notebooks) < 2:
+            return
+        i = self.notebooks.index(self.notebook)
+        self.show_notebook(self.notebooks[(i + delta) % len(self.notebooks)])
+
+    def action_open(self) -> None:
+        """Ctrl+O: open a file in a new tab, or bring it to the front if it is open already."""
+        self.query_one(CompletionMenu).hide()
+        self.push_screen(OpenDialog(self.notebook.base_dir), self.open_path)
+
+    async def open_path(self, name: str | None) -> Notebook | None:
+        if not name:
+            return None
+        path = os.path.abspath(os.path.expanduser(name))
+        for nb in self.notebooks:
+            if nb.path == path:
+                self.show_notebook(nb)
+                return nb
+        if os.path.isdir(path):
+            self.notify(f"{name} is a folder: choose a file in it", severity="warning")
+            return None
+        try:
+            nb = Notebook(path, self.python)
+        except (OSError, UnicodeDecodeError) as e:
+            self.notify(f"Cannot open {os.path.basename(path)}: {e}", severity="error", timeout=10)
+            return None
+        self.notebooks.append(nb)
+        await self.query_one("#notebooks", ContentSwitcher).add_content(nb)
+        await self.query_one(Tabs).add_tab(Tab(self.tab_label(nb), id=nb.tab_id))
+        self.update_tabs()  # a second file of the same name: both tabs show their folder now
+        self.show_notebook(nb)
+        if not os.path.exists(path):
+            self.notify(f"New notebook {nb.name}: Ctrl+S creates the file")
+        self.run_worker(nb.ensure_kernel(), group="kernel")
+        return nb
+
+    def action_close_tab(self) -> None:
+        """Ctrl+W: close the tab shown, after asking about unsaved changes; the last tab quits."""
+        nb = self.notebook
+        if len(self.notebooks) == 1:
+            self.run_worker(self.action_quit(), group="quit")
+            return
+        if not nb.dirty:
+            self.run_worker(self.close_notebook(nb), group="tabs")
+            return
+
+        def after(choice: str | None) -> None:
+            then = lambda: self.run_worker(self.close_notebook(nb), group="tabs")  # noqa: E731
+            if choice == "discard":
+                then()
+            elif choice == "save":
+                self._save(nb, then)
+
+        self.push_screen(QuitDialog(self._dialog_name(nb), closing=True), after)
+
+    async def close_notebook(self, nb: Notebook) -> None:
+        if nb not in self.notebooks:
+            return
+        if len(self.notebooks) == 1:
+            self.exit()
+            return
+        i = self.notebooks.index(nb)
+        nb.close_kernel()
+        self.notebooks.remove(nb)
+        if nb is self._active:
+            self.show_notebook(self.notebooks[min(i, len(self.notebooks) - 1)])
+        await self.query_one(Tabs).remove_tab(nb.tab_id)
+        await nb.remove()
+        self.update_tabs()
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
-        self.update_title()
+        area = event.text_area
+        self.update_title(area.notebook if isinstance(area, CodeArea) else None)
 
     # -- the type hint: what the expression at the cursor is, on the cell's bottom border --
 
@@ -1049,11 +1386,7 @@ class PandasEdit(App):
             self.schedule_hint(area)  # the kernel has to be asked: once the cursor rests
 
     def forget_signatures(self) -> None:
-        """After a run or a restart names may be bound to other things; answers still on their way are stale."""
-        self._signatures = {}
-        self._signatures_gen += 1
-
-    _signatures_gen = 0
+        self.notebook.forget_signatures()
 
     # parameter hints: inside a call, the border shows its signature instead of the type
 
@@ -1066,10 +1399,11 @@ class PandasEdit(App):
     def _show_call_hint(self, area: CodeArea) -> bool:
         """Show the parameter hint from the known signatures; False if the kernel must be asked first,
         or there is no call with a signature here."""
+        known = area.notebook.signatures
         for site in self.call_context(area):
-            if site.callee not in self._signatures:
+            if site.callee not in known:
                 return False
-            sig = self._signatures[site.callee]
+            sig = known[site.callee]
             if sig is not None:  # the innermost call with a known signature
                 area.border_subtitle = format_call(sig, site.index, site.keyword, max(40, area.size.width - 4))
                 return True
@@ -1101,29 +1435,30 @@ class PandasEdit(App):
     def _update_hint(self, area: CodeArea) -> None:
         if self.focused is not area or self._show_call_hint(area):
             return
+        nb = area.notebook
         exprs = self.hint_exprs(area)
-        unknown = [s.callee for s in self.call_context(area) if s.callee not in self._signatures]
+        unknown = [s.callee for s in self.call_context(area) if s.callee not in nb.signatures]
         if not exprs and not unknown:
             area.border_subtitle = ""
             return
-        if not self.kernel.alive or self.cell_running or self.kernel.busy():
+        if not nb.kernel.alive or nb.cell_running or nb.kernel.busy():
             return  # keep what is shown; asked again when the cursor moves
 
         async def ask() -> None:
-            text, cursor, gen = area.text, area.cursor_location, self._signatures_gen
+            text, cursor, gen = area.text, area.cursor_location, nb.signatures_gen
             try:
                 if unknown:
-                    sigs = await asyncio.to_thread(self.kernel.request, "signatures", exprs=unknown,
-                                                   sources=self.sources())
-                    if gen != self._signatures_gen:
+                    sigs = await asyncio.to_thread(nb.kernel.request, "signatures", exprs=unknown,
+                                                   sources=nb.sources())
+                    if gen != nb.signatures_gen:
                         return  # a cell ran or the kernel restarted meanwhile: these may be stale
-                    self._signatures.update(zip(unknown, sigs))
+                    nb.signatures.update(zip(unknown, sigs))
                 if self.focused is not area or (area.text, area.cursor_location) != (text, cursor):
                     return  # moved on meanwhile: that move scheduled its own hint
                 if self._show_call_hint(area):
                     return
-                r = await asyncio.to_thread(self.kernel.request, "inspect", exprs=exprs,
-                                            sources=self.sources()) if exprs else None
+                r = await asyncio.to_thread(nb.kernel.request, "inspect", exprs=exprs,
+                                            sources=nb.sources()) if exprs else None
             except (KernelError, KernelGone):
                 r = None
             if self.focused is area and self.hint_exprs(area) == exprs:
@@ -1132,7 +1467,7 @@ class PandasEdit(App):
         self.run_worker(ask(), group="hint", exclusive=True)
 
     def on_code_area_navigate(self, msg: CodeArea.Navigate) -> None:
-        cells = self.cells()
+        cells = msg.area.notebook.cells()
         i = cells.index(msg.area.cell)
         j = i + msg.direction
         if 0 <= j < len(cells):
@@ -1154,10 +1489,11 @@ class PandasEdit(App):
         and sent when the answer is in.
         """
         menu = self.query_one(CompletionMenu)
-        if not self.kernel.alive or self.cell_running:
+        nb = area.notebook
+        if not nb.kernel.alive or nb.cell_running:
             if explicit:
                 x, y = area.cursor_screen_offset
-                title = "kernel busy: a cell is running (F4 interrupts)" if self.kernel.alive else "no kernel"
+                title = "kernel busy: a cell is running (F4 interrupts)" if nb.kernel.alive else "no kernel"
                 menu.show(Menu([], title, "general", ""), x, y)
             return
         if self._completing:
@@ -1166,20 +1502,17 @@ class PandasEdit(App):
         self._completing = True
         self.run_worker(self._complete(area, explicit), group="complete")
 
-    @property
-    def cell_running(self) -> bool:
-        return self.lock.locked()
-
     _completing = False
     _completion_wanted: tuple[CodeArea, bool] | None = None
 
     async def _complete(self, area: CodeArea, explicit: bool) -> None:
         menu = self.query_one(CompletionMenu)
+        nb = area.notebook
         row, col = area.cursor_location
         text = area.text
         try:
-            r = await asyncio.to_thread(self.kernel.request, "complete", text=text, cursor=area.offset_of((row, col)),
-                                        line=row, column=col, sources=self.sources())
+            r = await asyncio.to_thread(nb.kernel.request, "complete", text=text, cursor=area.offset_of((row, col)),
+                                        line=row, column=col, sources=nb.sources())
         except (KernelError, KernelGone) as e:  # completion must never break typing
             self.log.error(f"completion failed: {e!r}")
             r = None
@@ -1208,74 +1541,52 @@ class PandasEdit(App):
     # -- running -----------------------------------------------------------------------
 
     async def run_cell(self, cell: Cell) -> bool:
-        async with self.lock:
-            if not await self._ensure_kernel():
+        """Run `cell` in the kernel of its own file: switching tabs meanwhile changes nothing."""
+        nb = cell.notebook
+        async with nb.lock:
+            if not await nb.ensure_kernel():
                 return False
             cell.add_class("running")
             cell.update_header("running…")
-            gen = self.kernel_gen
+            self.update_title(nb)
+            gen = nb.kernel_gen
             try:
-                out = await asyncio.to_thread(self.kernel.request, "run", code=cell.area.text, sources=self.sources(),
-                                            key=cell.uid)
+                out = await asyncio.to_thread(nb.kernel.request, "run", code=cell.area.text, sources=nb.sources(),
+                                              key=cell.uid)
             except KernelGone:
-                if gen != self.kernel_gen:
+                if nb.closed:
+                    return False  # its tab was closed: the kernel went with it
+                if gen != nb.kernel_gen:
                     error = "The kernel was restarted while this cell ran."
                 else:
-                    detail = self.kernel.drain_stderr().strip()
+                    detail = nb.kernel.drain_stderr().strip()
                     error = ("The kernel died while running this cell" + (f":\n{detail}" if detail else ".")
                              + "\nA new kernel is starting: variables from earlier cells are gone.")
-                    self.run_worker(self._restart_kernel(announce=False), group="kernel")
+                    self.run_worker(nb.restart_kernel(announce=False), group="kernel")
                 out = {"stdout": "", "error": error, "display": None, "count": cell.count}
             except KernelError as e:
                 out = {"stdout": "", "error": str(e), "display": None, "count": cell.count}
-            stray = self.kernel.drain_stderr()  # output written around the capture, e.g. by C code
+            stray = nb.kernel.drain_stderr()  # output written around the capture, e.g. by C code
             if stray:
                 out["stdout"] = (out.get("stdout") or "") + stray
             cell.show(out, out["count"])
-            self.forget_signatures()
+            nb.forget_signatures()
             if isinstance(self.focused, CodeArea):
                 self.schedule_hint(self.focused)  # what was sniffed may be live now
-            return out["error"] is None
-
-    # -- the kernel ----------------------------------------------------------------------
-
-    async def _ensure_kernel(self) -> bool:
-        async with self._kernel_lock:
-            if self.kernel.alive:
-                return True
-            try:
-                await asyncio.to_thread(self.kernel.start)
-            except Exception as e:  # noqa: BLE001 — shown to the user
-                self.notify(f"The kernel did not start ({self.kernel.python}): {e}", severity="error", timeout=15)
-                return False
-            self.kernel_gen += 1
-            self.update_title()
-            return True
-
-    async def _restart_kernel(self, announce: bool = True) -> None:
-        async with self._kernel_lock:
-            self.kernel_gen += 1
-            self.forget_signatures()
-            try:
-                await asyncio.to_thread(self.kernel.restart)
-            except Exception as e:  # noqa: BLE001
-                self.notify(f"The kernel did not start: {e}", severity="error", timeout=15)
-            self.update_title()
-            for c in self.cells():
-                c.count = None  # the old counts referred to the old kernel
-                c.update_header()
-        if announce:
-            self.notify("Kernel restarted: variables are gone")
+            ok = out["error"] is None
+        self.update_title(nb)  # the tab no longer shows it running
+        return ok
 
     def action_interrupt(self) -> None:
-        if not self.cell_running:
-            self.notify("Nothing is running")
+        nb = self.notebook
+        if not nb.cell_running:
+            self.notify("Nothing is running in this tab")
             return
-        self.kernel.interrupt()
-        gen = self.kernel_gen
+        nb.kernel.interrupt()
+        gen = nb.kernel_gen
 
         def still_running() -> None:
-            if self.cell_running and gen == self.kernel_gen:
+            if nb.cell_running and gen == nb.kernel_gen:
                 self.notify("Still running: restart the kernel from the command palette (Ctrl+P)",
                             severity="warning", timeout=8)
 
@@ -1305,8 +1616,10 @@ class PandasEdit(App):
         self.run_worker(self.run_cell(cell), group="run")
 
     async def action_run_all(self) -> None:
+        nb = self.notebook
+
         async def run_all() -> None:
-            for cell in self.cells():
+            for cell in nb.cells():
                 if not await self.run_cell(cell):
                     cell.scroll_visible()
                     break
@@ -1314,7 +1627,7 @@ class PandasEdit(App):
         self.run_worker(run_all(), group="run")
 
     def _advance(self, cell: Cell) -> None:
-        cells = self.cells()
+        cells = cell.notebook.cells()
         i = cells.index(cell)
         if i + 1 < len(cells):
             cells[i + 1].area.focus()
@@ -1327,10 +1640,11 @@ class PandasEdit(App):
         new.area.focus()
 
     async def _insert_after(self, cell: Cell) -> Cell:
-        before = self.snapshot()
+        nb = cell.notebook
+        before = nb.snapshot()
         new = Cell(cellfile.CellSource(""))
-        await self._mount_cell(new, after=cell)
-        self.record(InsertCell("insert cell", before, cid=new.uid, after_cid=cell.uid))
+        await nb.mount_cell(new, after=cell)
+        self.record(InsertCell("insert cell", before, cid=new.uid, after_cid=cell.uid), nb)
         new.scroll_visible()
         return new
 
@@ -1341,14 +1655,17 @@ class PandasEdit(App):
 
     async def action_delete_cell(self) -> None:
         cell = self.current()
-        cells = self.cells()
-        if cell is None or len(cells) == 1:
+        if cell is None:
+            return
+        nb = cell.notebook
+        cells = nb.cells()
+        if len(cells) == 1:
             return
         i = cells.index(cell)
-        op = DeleteCell("delete cell", self.snapshot(), cid=cell.uid, state=self.cell_state(cell.uid),
+        op = DeleteCell("delete cell", nb.snapshot(), cid=cell.uid, state=nb.cell_state(cell.uid),
                         after_cid=cells[i - 1].uid if i else None)
-        self.remove_cell(cell.uid)
-        self.record(op)
+        nb.remove_cell(cell.uid)
+        self.record(op, nb)
         self.notify("Cell deleted · Ctrl+Z restores it")
 
     def action_split_cell(self) -> None:
@@ -1356,6 +1673,7 @@ class PandasEdit(App):
         cell = self.current()
         if cell is None:
             return
+        nb = cell.notebook
         area = cell.area
         offset = area.offset_of(min(area.selection))
         parts = split_text(area.text, offset)
@@ -1363,59 +1681,63 @@ class PandasEdit(App):
             self.notify("Put the cursor inside the code to split it (Ctrl+N adds an empty cell)")
             return
         upper, lower = parts
-        op = SplitCell("split cell", self.snapshot(), cid=cell.uid, old_text=area.text, upper=upper,
+        op = SplitCell("split cell", nb.snapshot(), cid=cell.uid, old_text=area.text, upper=upper,
                        new_cid=next(Cell._ids), lower=CellState(lower))
-        self.set_cell_text(cell.uid, upper)
-        self.insert_cell(op.new_cid, op.lower, cell.uid)
-        self.record(op)
-        new = self._cell(op.new_cid)
+        nb.set_cell_text(cell.uid, upper)
+        nb.insert_cell(op.new_cid, op.lower, cell.uid)
+        self.record(op, nb)
+        new = nb.cell(op.new_cid)
         self.call_after_refresh(new.area.move_cursor, (0, 0))
 
     def action_join_cell(self) -> None:
         """Append the cell below to the current one."""
         cell = self.current()
-        cells = self.cells()
         if cell is None:
             return
+        nb = cell.notebook
+        cells = nb.cells()
         i = cells.index(cell)
         if i + 1 >= len(cells):
             self.notify("No cell below to join")
             return
         below = cells[i + 1]
         joined, at = join_texts(cell.area.text, below.area.text)
-        op = JoinCells("join cells", self.snapshot(), cid=cell.uid, old_text=cell.area.text, joined=joined,
-                       other=below.uid, other_state=self.cell_state(below.uid))
-        self.remove_cell(below.uid)
-        self.set_cell_text(cell.uid, joined)
-        self.record(op)
+        op = JoinCells("join cells", nb.snapshot(), cid=cell.uid, old_text=cell.area.text, joined=joined,
+                       other=below.uid, other_state=nb.cell_state(below.uid))
+        nb.remove_cell(below.uid)
+        nb.set_cell_text(cell.uid, joined)
+        self.record(op, nb)
         cell.area.focus()
         cell.area.move_cursor(cell.area.location_of(at))
 
-    # -- notebook-level undo ---------------------------------------------------------------
+    # -- notebook-level undo: each file has its own history ------------------------------
 
-    def record(self, op: Operation) -> None:
-        op.after = self.snapshot()
-        self.history.record(op)
-        self.update_title()
+    def record(self, op: Operation, nb: Notebook | None = None) -> None:
+        nb = nb or self.notebook
+        op.after = nb.snapshot()
+        nb.history.record(op)
+        self.update_title(nb)
 
     def action_undo(self) -> None:
         """Undo a cell operation if nothing changed since it, or if this cell has no edits to undo.
 
         Otherwise undo typing in the focused cell (or input field).
         """
+        nb = self.notebook
         area = self.focused if isinstance(self.focused, CodeArea) else None
         typing_to_undo = area is not None and bool(area.history.undo_stack)
-        if self.history.can_undo(self, fresh_only=True) or (
-            self.history.can_undo(self, fresh_only=False) and not typing_to_undo and area is not None
+        if nb.history.can_undo(nb, fresh_only=True) or (
+            nb.history.can_undo(nb, fresh_only=False) and not typing_to_undo and area is not None
         ):
-            op, warning = self.history.undo(self)
+            op, warning = nb.history.undo(nb)
             self._after_history("undone", op, warning)
         elif hasattr(self.focused, "action_undo"):
             self.focused.action_undo()  # type: ignore[union-attr]
 
     def action_redo(self) -> None:
-        if self.history.can_redo(self):
-            op, warning = self.history.redo(self)
+        nb = self.notebook
+        if nb.history.can_redo(nb):
+            op, warning = nb.history.redo(nb)
             self._after_history("redone", op, warning)
         elif hasattr(self.focused, "action_redo"):
             self.focused.action_redo()  # type: ignore[union-attr]
@@ -1427,14 +1749,21 @@ class PandasEdit(App):
 
     def get_system_commands(self, screen):  # the command palette, Ctrl+P
         yield from super().get_system_commands(screen)
-        yield SystemCommand("Restart kernel", f"Fresh Python process ({self.kernel.python}); variables are lost",
-                            lambda: self.run_worker(self._restart_kernel(), group="kernel"))
-        if self.cell_running:
+        nb = self.notebook
+        yield SystemCommand("Open file", "Ctrl+O: a notebook in a new tab, with its own kernel", self.action_open)
+        yield SystemCommand("Close tab", f"Ctrl+W: close {nb.name} and stop its kernel", self.action_close_tab)
+        for other in self.notebooks:
+            if other is not nb:
+                yield SystemCommand(f"Switch to {self.tab_label(other)}", other.path or "untitled notebook",
+                                    lambda n=other: self.show_notebook(n))
+        yield SystemCommand("Restart kernel", f"Fresh Python process for {nb.name} ({nb.kernel.python}); "
+                            "variables are lost", lambda: self.run_worker(nb.restart_kernel(), group="kernel"))
+        if nb.cell_running:
             yield SystemCommand("Interrupt kernel", "F4: stop the running cell", self.action_interrupt)
-        if self.history.undo_stack:
-            op = self.history.undo_stack[-1]
+        if nb.history.undo_stack:
+            op = nb.history.undo_stack[-1]
             yield SystemCommand(f"Undo {op.label}", "Undo the last cell operation",
-                                lambda: self._after_history("undone", *self.history.undo(self)))
+                                lambda: self._after_history("undone", *nb.history.undo(nb)))
         chat = self.query_one(ChatPanel)
         yield SystemCommand("Chat", "F6: ask a model about the notebook and its data", self.action_chat)
         if chat.history:
@@ -1464,62 +1793,16 @@ class PandasEdit(App):
                                 "in every cell", self.action_rename)
             yield SystemCommand("Split cell at cursor", "F9", self.action_split_cell)
             yield SystemCommand("Join with the cell below", "F10", self.action_join_cell)
-        if self.history.redo_stack:
-            op = self.history.redo_stack[-1]
+        if nb.history.redo_stack:
+            op = nb.history.redo_stack[-1]
             yield SystemCommand(f"Redo {op.label}", "Redo the last undone cell operation",
-                                lambda: self._after_history("redone", *self.history.redo(self)))
+                                lambda: self._after_history("redone", *nb.history.redo(nb)))
 
     def action_toggle_line_numbers(self) -> None:
         CodeArea.line_numbers = not CodeArea.line_numbers
-        for c in self.cells():
-            c.area.show_line_numbers = CodeArea.line_numbers
-
-    # the Notebook protocol of history.py
-
-    def cell_ids(self) -> list[int]:
-        return [c.uid for c in self.cell_list]
-
-    def _cell(self, cid: int) -> Cell:
-        return next(c for c in self.cell_list if c.uid == cid)
-
-    def cell_state(self, cid: int) -> CellState:
-        c = self._cell(cid)
-        return CellState(c.area.text, c.title, c.outcome, c.count)
-
-    def cell_text(self, cid: int) -> str:
-        return self._cell(cid).area.text
-
-    def set_cell_text(self, cid: int, text: str) -> None:
-        area = self._cell(cid).area
-        area.replace(text, (0, 0), area.location_of(len(area.text)))
-
-    def insert_cell(self, cid: int, state: CellState, after: int | None) -> None:
-        new = Cell(cellfile.CellSource(state.code, state.title), uid=cid)
-        new.outcome, new.count = state.outcome, state.count
-        self._mount_cell(new, after=self._cell(after) if after is not None else None)
-        self.call_after_refresh(new.area.focus)
-        self.call_after_refresh(new.scroll_visible)
-
-    def remove_cell(self, cid: int) -> None:
-        cell = self._cell(cid)
-        i = self.cell_list.index(cell)
-        self.cell_list.remove(cell)
-        if self.focused is not None and cell in self.focused.ancestors_with_self and self.cell_list:
-            self.cell_list[min(i, len(self.cell_list) - 1)].area.focus()
-        cell.remove()
-
-    def snapshot(self) -> str:
-        return self.notebook_text()
-
-    def _mount_cell(self, new: Cell, after: Cell | None):
-        """Mount `new` after `after`, or first when None. Updates the cell list at once."""
-        notebook = self.query_one("#notebook")
-        if after is None:
-            first = self.cell_list[0] if self.cell_list else None
-            self.cell_list.insert(0, new)
-            return notebook.mount(new, before=first) if first else notebook.mount(new)
-        self.cell_list.insert(self.cell_list.index(after) + 1, new)
-        return notebook.mount(new, after=after)
+        for nb in self.notebooks:
+            for c in nb.cells():
+                c.area.show_line_numbers = CodeArea.line_numbers
 
     def action_rename(self) -> None:
         """Shift+F6: rename the name at the cursor wherever it means the same thing, in every cell."""
@@ -1530,15 +1813,17 @@ class PandasEdit(App):
         self.run_worker(self._rename(area), group="rename", exclusive=True)
 
     async def _rename(self, area: CodeArea) -> None:
+        """Renames within the cell's own file: other tabs are other programs."""
         cell = area.cell
-        texts, before = self.sources(), self.snapshot()
-        index = self.cells().index(cell)
+        nb = cell.notebook
+        texts, before = nb.sources(), nb.snapshot()
+        index = nb.cells().index(cell)
         row, col = area.cursor_location
         target = await asyncio.to_thread(rename.find, texts, index, row, col)
         if target.error:
             self.notify(f"Cannot rename: {target.error}", severity="warning")
             return
-        if self.snapshot() != before:
+        if nb.snapshot() != before:
             return  # typed on while Jedi was looking: its places are stale
 
         def check(new: str) -> tuple[str, str] | None:
@@ -1549,20 +1834,20 @@ class PandasEdit(App):
             return None
 
         def done(new: str | None) -> None:
-            if not new or self.snapshot() != before:
+            if not new or nb.snapshot() != before or nb.closed:
                 return
-            ids = [c.uid for c in self.cells()]
+            ids = [c.uid for c in nb.cells()]
             op = ReplaceTexts(f"rename {target.name} → {new}", before)
             for i, (old, text) in enumerate(zip(texts, rename.apply(texts, target, new))):
                 if text != old:
-                    self.set_cell_text(ids[i], text)
+                    nb.set_cell_text(ids[i], text)
                     op.changes.append((ids[i], old, text))
             if not op.changes:
                 return
-            self.record(op)
+            self.record(op, nb)
             area.cursor_location = (row, rename.moved_column(target, new, index, row, col))
             area.focus()
-            ran = any(c.count is not None for c in self.cells())
+            ran = any(c.count is not None for c in nb.cells())
             self.notify(f"Renamed {target.name} → {new}: {target.describe()} · Ctrl+Z undoes"
                         + (" · run the cells again for the kernel to know it" if ran else ""))
 
@@ -1571,7 +1856,7 @@ class PandasEdit(App):
     def action_focus_cell(self, delta: int) -> None:
         cells = self.cells()
         cell = self.current()
-        i = cells.index(cell) if cell else 0
+        i = cells.index(cell) if cell in cells else 0
         j = max(0, min(len(cells) - 1, i + delta))
         cells[j].area.focus()
         cells[j].scroll_visible()
@@ -1600,49 +1885,76 @@ class PandasEdit(App):
         else:
             await self.action_run(True)
 
-    def action_save(self) -> None:
-        if self.path:
-            self._write(self.path)
-        else:
-            self.push_screen(FileNameDialog(), self._save_as)
+    # -- saving and quitting -------------------------------------------------------------
 
-    def _save_as(self, name: str | None, then_quit: bool = False) -> None:
+    def action_save(self) -> None:
+        self._save(self.notebook)
+
+    def _save(self, nb: Notebook, then=None) -> None:
+        """Write `nb` to its file, or ask for a name first; `then` runs once it is written."""
+        if nb.path:
+            self._write(nb, nb.path)
+            if then:
+                then()
+        else:
+            self.push_screen(FileNameDialog(), lambda name: self._save_as(nb, name, then))
+
+    def _save_as(self, nb: Notebook, name: str | None, then=None) -> None:
         if not name:
             return
         path = os.path.abspath(os.path.expanduser(name))
         if os.path.exists(path):
             self.notify(f"{name} exists already: choose another name", severity="warning")
             return
-        self.path = path
-        self._write(path)
-        if then_quit:
-            self.exit()
+        if any(n.path == path for n in self.notebooks):
+            self.notify(f"{name} is open in another tab: choose another name", severity="warning")
+            return
+        nb.path = path
+        self._write(nb, path)
+        self.update_tabs()
+        if then:
+            then()
 
-    def _write(self, path: str) -> None:
-        text = self.notebook_text()
+    def _write(self, nb: Notebook, path: str) -> None:
+        text = nb.notebook_text()
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
-        self.saved_text = text
-        self.update_title()
+        nb.saved_text = text
+        self.update_title(nb)
         self.notify(f"saved {os.path.basename(path)}")
 
+    @staticmethod
+    def _dialog_name(nb: Notebook) -> str:
+        return nb.name if nb.path else "this untitled notebook"
+
     async def action_quit(self) -> None:
-        """Every way of quitting (Ctrl+Q, the command palette) comes through here."""
-        if not self.dirty:
+        """Every way of quitting (Ctrl+Q, the command palette) comes through here.
+
+        Each tab with unsaved changes is shown in turn and asked about; Esc on any keeps editing.
+        """
+        self._quit_queue = [nb for nb in self.notebooks if nb.dirty]
+        self._quit_next()
+
+    def _quit_next(self) -> None:
+        while self._quit_queue and not self._quit_queue[0].dirty:
+            self._quit_queue.pop(0)
+        if not self._quit_queue:
             self.exit()
             return
-        name = os.path.basename(self.path) if self.path else "this untitled notebook"
-        self.push_screen(QuitDialog(name), self._after_quit_dialog)
+        nb = self._quit_queue[0]
+        self.show_notebook(nb)
+        self.push_screen(QuitDialog(self._dialog_name(nb)), self._after_quit_dialog)
 
     def _after_quit_dialog(self, choice: str | None) -> None:
+        if not self._quit_queue:
+            return
+        nb = self._quit_queue.pop(0)
         if choice == "discard":
-            self.exit()
+            self._quit_next()
         elif choice == "save":
-            if self.path:
-                self._write(self.path)
-                self.exit()
-            else:
-                self.push_screen(FileNameDialog(), lambda name: self._save_as(name, then_quit=True))
+            self._save(nb, self._quit_next)
+        else:
+            self._quit_queue = []  # Esc: keep editing
 
     # -- panel: census and why ---------------------------------------------------------
 
@@ -1710,25 +2022,26 @@ class PandasEdit(App):
             self._ask_kernel_for_panel("why", render_why, expr=expr)
 
     def _ask_kernel_for_panel(self, op: str, render, **args: Any) -> None:
-        if not self.kernel.alive or self.cell_running:
-            self.notify("The kernel is busy: a cell is running (F4 interrupts)" if self.kernel.alive else "No kernel")
+        nb = self.notebook
+        if not nb.kernel.alive or nb.cell_running:
+            self.notify("The kernel is busy: a cell is running (F4 interrupts)" if nb.kernel.alive else "No kernel")
             return
         self._help_shown = args.get("exprs") if op == "help" else None  # F1 again scrolls only its own help
 
         async def ask() -> None:
             try:
-                result = await asyncio.to_thread(self.kernel.request, op, sources=self.sources(), **args)
+                result = await asyncio.to_thread(nb.kernel.request, op, sources=nb.sources(), **args)
             except (KernelError, KernelGone) as e:
-                self.show_panel(Text(f"{op}: {e}", style="red"))
+                if nb is self._active:
+                    self.show_panel(Text(f"{op}: {e}", style="red"))
                 return
-            self.show_panel(render(result))
+            if nb is self._active:  # the tab was switched meanwhile: the answer is about the other file
+                self.show_panel(render(result))
 
         self.show_panel(Text("asking the kernel …", style="dim"))
         self.run_worker(ask(), group="panel", exclusive=True)
 
-    # -- chat ----------------------------------------------------------------------------
-
-    last_area: CodeArea | None = None  # the cell edited last: what chat code replaces or goes below
+    # -- chat: about the file in the tab shown -------------------------------------------
 
     def action_chat(self) -> None:
         """F6: open the chat; from the chat, back to the code; from the code, back into the chat."""
@@ -1743,8 +2056,7 @@ class PandasEdit(App):
     def close_chat(self, keep_open: bool = False) -> None:
         chat = self.query_one(ChatPanel)
         chat.display = keep_open
-        area = self.last_area if self.last_area in [c.area for c in self.cells()] else self.cells()[0].area
-        area.focus()
+        self.notebook.focus_area().focus()
 
     async def _show_chat_context(self) -> None:
         from . import llm
@@ -1759,21 +2071,23 @@ class PandasEdit(App):
             self.action_chat()
         chat.note(f"What a question carries now ({ctx.summary()}):\n\n{ctx.text}")
 
-    def _chat_cell(self) -> Cell:
-        cells = self.cells()
-        return next((c for c in cells if c.area is self.last_area), cells[-1])
+    def _chat_cell(self, nb: Notebook | None = None) -> Cell:
+        nb = nb or self.notebook
+        cells = nb.cells()
+        return next((c for c in cells if c.area is nb.last_area), cells[-1])
 
     async def chat_context(self, budget_tokens: int, share_output: bool = False):
         """What the model is told: every frame's census (if the kernel is free), the cells, the
         last error, and, if shared, what the cell edited last showed."""
         from .chat import OUTPUT_ROWS, build_context, output_text
 
-        cell = self._chat_cell()
-        cells = self.cells()
+        nb = self.notebook
+        cell = self._chat_cell(nb)
+        cells = nb.cells()
         schemas: list[dict] = []
-        if self.kernel.alive and not self.cell_running:
+        if nb.kernel.alive and not nb.cell_running:
             try:
-                schemas = await asyncio.to_thread(self.kernel.request, "schemas", sources=self.sources())
+                schemas = await asyncio.to_thread(nb.kernel.request, "schemas", sources=nb.sources())
             except (KernelError, KernelGone):
                 schemas = []
         error = cell.outcome.get("error") if cell.outcome else None
@@ -1781,14 +2095,14 @@ class PandasEdit(App):
         if share_output:
             table = None
             display = (cell.outcome or {}).get("display") or {}
-            if display.get("type") == "frame" and self.kernel.alive and not self.cell_running:
+            if display.get("type") == "frame" and nb.kernel.alive and not nb.cell_running:
                 try:  # the table with its values in full, not as the cell shortens them
-                    table = await asyncio.to_thread(self.kernel.request, "shown_text", key=cell.uid,
+                    table = await asyncio.to_thread(nb.kernel.request, "shown_text", key=cell.uid,
                                                     rows=OUTPUT_ROWS)
                 except (KernelError, KernelGone):
                     table = None
             output = output_text(cell.outcome, table)
-        return build_context(schemas, self.sources(), cells.index(cell), error, budget_tokens, output)
+        return build_context(schemas, nb.sources(), cells.index(cell), error, budget_tokens, output)
 
     def action_chat_copy(self, n: int) -> None:
         """"▸ copy" under a reply: the whole reply to the clipboard."""
@@ -1800,16 +2114,17 @@ class PandasEdit(App):
         if not blocks:
             self.notify("No code in that reply")
             return
-        after = self._chat_cell()
+        nb = self.notebook
+        after = self._chat_cell(nb)
         for code in blocks:
-            before = self.snapshot()
+            before = nb.snapshot()
             new = Cell(cellfile.CellSource(code))
-            await self._mount_cell(new, after=after)
-            self.record(InsertCell("insert cell from chat", before, cid=new.uid, after_cid=after.uid))
+            await nb.mount_cell(new, after=after)
+            self.record(InsertCell("insert cell from chat", before, cid=new.uid, after_cid=after.uid), nb)
             after = new
         after.scroll_visible()
         what = f"{len(blocks)} cells" if len(blocks) > 1 else "a cell"
-        self.notify(f"Inserted {what} below cell {self.cells().index(self._chat_cell()) + 1} · Ctrl+Z removes")
+        self.notify(f"Inserted {what} below cell {nb.cells().index(self._chat_cell(nb)) + 1} · Ctrl+Z removes")
 
     def action_chat_replace(self, n: int) -> None:
         """Shift+F7: replace the cell edited last with the reply's code, after showing the change."""
@@ -1817,17 +2132,18 @@ class PandasEdit(App):
         if not blocks:
             self.notify("No code in that reply")
             return
-        cell = self._chat_cell()
+        nb = self.notebook
+        cell = self._chat_cell(nb)
         old, new = cell.area.text, "\n\n".join(blocks)
-        number = self.cells().index(cell) + 1
+        number = nb.cells().index(cell) + 1
 
         def done(ok: bool | None) -> None:
-            if not ok or cell not in self.cells():
+            if not ok or cell not in nb.cells():
                 return
-            op = ReplaceTexts("replace cell from chat", self.snapshot())
-            self.set_cell_text(cell.uid, new)
+            op = ReplaceTexts("replace cell from chat", nb.snapshot())
+            nb.set_cell_text(cell.uid, new)
             op.changes.append((cell.uid, old, new))
-            self.record(op)
+            self.record(op, nb)
             cell.scroll_visible()
 
         self.push_screen(ReplaceDialog(old, new, f"Replace cell {number} with the suggestion?"), done)
@@ -1837,7 +2153,8 @@ def main() -> None:
     import argparse
 
     p = argparse.ArgumentParser(prog="tallynote", description="A terminal notebook for pandas.")
-    p.add_argument("file", nargs="?", help="a .py file in # %% cell format (created on save)")
+    p.add_argument("files", nargs="*", metavar="file",
+                   help="the .py files in # %%%% cell format to open, one tab each (created on save); Ctrl+O opens more")
     p.add_argument("--python", help="interpreter or venv for the kernel "
                    "(default: $VIRTUAL_ENV, else the nearest .venv above the notebook, else this Python)")
     p.add_argument("--keys", action="store_true", help="show the keys this terminal reports, then exit")
@@ -1855,11 +2172,11 @@ def main() -> None:
     if args.keys:
         KeyProbe().run()
         return
-    app = PandasEdit(args.file, args.python)
+    app = PandasEdit(args.files, args.python)
     try:
         app.run()
     finally:
-        app.kernel.close()
+        app.close_kernels()
 
 
 class KeyProbe(App):
