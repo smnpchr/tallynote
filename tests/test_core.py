@@ -258,6 +258,27 @@ def test_kernel_returns_last_value_and_clean_traceback():
     assert "ZeroDivisionError" in err.error and "kernel.py" not in err.error
 
 
+def test_kernel_hands_over_output_as_it_comes_and_keeps_late_handlers_working():
+    import logging
+
+    from tallynote.kernel import Kernel
+
+    seen = []
+    k = Kernel(on_output=seen.append)
+    k.run("import logging\nh = logging.StreamHandler()\nlog = logging.getLogger('t-late')\nlog.addHandler(h)")
+    out = k.run("print('a', flush=True)\nlog.warning('b')")
+    assert out.stdout == "a\nb\n" and "".join(seen) == "a\nb\n"
+    logging.getLogger("t-late").handlers.clear()
+
+
+def test_terminal_text_keeps_what_a_carriage_return_leaves():
+    from tallynote.app import terminal_text
+
+    assert terminal_text("plain\n") == "plain\n"
+    assert terminal_text("\r 10%\r 50%\r100%\ndone\n") == "100%\ndone\n"
+    assert terminal_text("a\r\nb") == "a\nb"
+
+
 def test_large_frames_rank_columns_from_a_sample(monkeypatch):
     import tallynote.census as census_mod
 

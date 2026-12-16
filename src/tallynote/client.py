@@ -21,7 +21,7 @@ import sys
 import threading
 from collections import deque
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from .protocol import KernelGone, receive, send
 
@@ -138,6 +138,7 @@ class KernelClient:
         self.info: KernelInfo | None = None
         self._lock = threading.Lock()
         self._stderr: deque[str] = deque(maxlen=2000)
+        self._on_output: Callable[[str], None] | None = None
 
     # -- lifecycle -----------------------------------------------------------------------
 
@@ -194,21 +195,32 @@ class KernelClient:
 
     # -- requests ------------------------------------------------------------------------
 
-    def request(self, op: str, **args: Any) -> Any:
-        """Send one request and wait for its answer. Raises KernelGone if the kernel died."""
+    def request(self, op: str, on_output: Callable[[str], None] | None = None, **args: Any) -> Any:
+        """Send one request and wait for its answer. Raises KernelGone if the kernel died.
+
+        `on_output` gets a running cell's output as it is written, from this thread, and what
+        reaches the kernel's stderr meanwhile (C code, subprocesses), from another thread.
+        """
         with self._lock:
             proc = self.proc
             if proc is None or proc.poll() is not None:
                 raise KernelGone()
+            self._on_output = on_output
             try:
                 send(proc.stdin, {"op": op, "args": args})
                 reply = receive(proc.stdout)
+                while "stream" in reply:  # output of the cell, ahead of its answer
+                    if on_output is not None:
+                        on_output(reply["stream"])
+                    reply = receive(proc.stdout)
             except (KernelGone, BrokenPipeError, OSError) as e:
                 try:
                     proc.wait(timeout=2)  # let it finish dying, so `alive` is accurate
                 except subprocess.TimeoutExpired:
                     proc.kill()
                 raise KernelGone() from e
+            finally:
+                self._on_output = None
         if not reply.get("ok"):
             raise KernelError(reply.get("error", "unknown error"))
         return reply.get("result")
@@ -221,7 +233,10 @@ class KernelClient:
 
     def _read_stderr(self, proc: subprocess.Popen) -> None:
         for line in iter(proc.stderr.readline, b""):
-            self._stderr.append(line.decode("utf-8", "replace"))
+            text = line.decode("utf-8", "replace")
+            self._stderr.append(text)  # still drained after the run: its place in the output
+            if (on_output := self._on_output) is not None:
+                on_output(text)
 
     def drain_stderr(self) -> str:
         """Output that bypassed the cell's capture: C libraries, subprocesses, crashes."""

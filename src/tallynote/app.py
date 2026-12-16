@@ -632,6 +632,7 @@ class Cell(Vertical):
         self.header = Static(classes="header")
         self.output = Output()
         self.output.display = False
+        self.live = ""  # the running cell's output so far
 
     def compose(self) -> ComposeResult:
         yield self.header
@@ -659,18 +660,43 @@ class Cell(Vertical):
     def source(self) -> cellfile.CellSource:
         return cellfile.CellSource(self.area.text, self.title)
 
+    def stream(self, text: str) -> None:
+        """More output of the run in progress: shown as it comes, the last lines of it."""
+        if not self.has_class("running"):
+            return  # it arrived after the answer
+        self.live += text
+        shown = terminal_text(self.live).rstrip("\n").split("\n")
+        if len(shown) > LIVE_LINES:
+            shown = [f"… {len(shown) - LIVE_LINES:,} lines above, all shown when the cell ends"] + shown[-LIVE_LINES:]
+        self.output.set([Text("\n".join(shown))], None)
+
     def show(self, outcome: dict, count: int) -> None:
         self.count = count
         self.outcome = outcome
+        self.live = ""
         self.remove_class("running")
         self.set_class(outcome.get("error") is not None, "error")
         parts: list[Any] = []
         if outcome.get("stdout"):
-            parts.append(Text(outcome["stdout"].rstrip("\n")))
+            parts.append(Text(terminal_text(outcome["stdout"]).rstrip("\n")))
         if outcome.get("error"):
             parts.append(Text(outcome["error"].rstrip("\n"), style="red"))
         self.output.set(parts, None if outcome.get("error") else outcome.get("display"))
         self.update_header()
+
+
+LIVE_LINES = 200  # a running cell shows its last lines; all of them once it ends
+
+
+def terminal_text(text: str) -> str:
+    """Output as a terminal leaves it: a carriage return starts the line over, as progress bars use it."""
+    if "\r" not in text:
+        return text
+    lines = []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        parts = [p for p in line.split("\r") if p]
+        lines.append(parts[-1] if parts else "")
+    return "\n".join(lines)
 
 
 def run_facts(outcome: dict) -> str:
@@ -1594,29 +1620,41 @@ class PandasEdit(App):
         async with nb.lock:
             if not await nb.ensure_kernel():
                 return False
+            cell.live = ""
             cell.add_class("running")
             cell.update_header("running…")
             self.update_title(nb)
             gen = nb.kernel_gen
+            loop = asyncio.get_running_loop()
+
+            def on_output(text: str) -> None:  # from the request's thread, and the kernel's stderr reader
+                loop.call_soon_threadsafe(cell.stream, text)
+
             try:
-                out = await asyncio.to_thread(nb.kernel.request, "run", code=cell.area.text, sources=nb.sources(),
-                                              key=cell.uid)
+                out = await asyncio.to_thread(nb.kernel.request, "run", on_output=on_output, code=cell.area.text,
+                                              sources=nb.sources(), key=cell.uid)
             except KernelGone:
                 if nb.closed:
                     return False  # its tab was closed: the kernel went with it
+                printed = cell.live
                 if gen != nb.kernel_gen:
                     error = "The kernel was restarted while this cell ran."
                 else:
                     detail = nb.kernel.drain_stderr().strip()
+                    if detail and printed.rstrip().endswith(detail):  # streamed too: shown once, in the error
+                        printed = printed.rstrip()[: -len(detail)]
                     error = ("The kernel died while running this cell" + (f":\n{detail}" if detail else ".")
                              + "\nA new kernel is starting: variables from earlier cells are gone.")
                     self.run_worker(nb.restart_kernel(announce=False), group="kernel")
-                out = {"stdout": "", "error": error, "display": None, "count": cell.count}
+                out = {"stdout": printed, "error": error, "display": None, "count": cell.count}
+                nb.kernel.drain_stderr()  # already part of what it printed
             except KernelError as e:
-                out = {"stdout": "", "error": str(e), "display": None, "count": cell.count}
-            stray = nb.kernel.drain_stderr()  # output written around the capture, e.g. by C code
-            if stray:
-                out["stdout"] = (out.get("stdout") or "") + stray
+                out = {"stdout": cell.live, "error": str(e), "display": None, "count": cell.count}
+                nb.kernel.drain_stderr()
+            else:
+                stray = nb.kernel.drain_stderr()  # output written around the capture, e.g. by C code
+                if stray:
+                    out["stdout"] = (out.get("stdout") or "") + stray
             cell.show(out, out["count"])
             nb.forget_signatures()
             if isinstance(self.focused, CodeArea):

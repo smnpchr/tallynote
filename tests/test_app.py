@@ -560,3 +560,15 @@ def test_shift_f6_renames_in_every_cell_and_ctrl_z_undoes_it(nb):
         assert texts(app) == original
 
     drive(nb, script)
+
+
+def test_a_running_cell_shows_its_output_before_it_ends(nb):
+    async def script(app, pilot):
+        await pilot.press("ctrl+n", *"import time; print('started', flush=True); time.sleep(2)", "ctrl+j")
+        cell = app.cells()[1]
+        assert await wait_for(pilot, lambda: "started" in cell.live, timeout=1.5)
+        assert cell.has_class("running") and cell.output.display
+        assert await wait_for(pilot, lambda: cell.outcome is not None)
+        assert cell.outcome["stdout"] == "started\n" and cell.live == ""
+
+    drive(nb, script)
