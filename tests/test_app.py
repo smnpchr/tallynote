@@ -543,8 +543,7 @@ def test_shift_f6_renames_in_every_cell_and_ctrl_z_undoes_it(nb):
         cell.area.focus()
         cell.area.cursor_location = (2, 2)  # in `orders = pd.read_csv("orders.csv", …)`
         await pilot.press("shift+f6")
-        await app.workers.wait_for_complete()
-        await pilot.pause()
+        assert await wait_for(pilot, lambda: type(app.screen).__name__ == "RenameDialog", timeout=15)
         assert type(app.screen).__name__ == "RenameDialog"
         await pilot.press(*"customers", "enter")  # taken: a warning first
         await pilot.pause()

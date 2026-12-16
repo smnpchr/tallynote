@@ -1,13 +1,17 @@
-"""Modal dialogs: unsaved changes on quit, asking for a file name, replacing a cell, renaming."""
+"""Modal dialogs: unsaved changes on quit, asking for a file name, opening one, replacing a cell, renaming."""
 
 from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Iterable
 
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Static
+from textual.widgets import Button, DirectoryTree, Input, Static
 
 DIALOG_CSS = """
 {name} {{ align: center middle; background: $background 60%; }}
@@ -23,7 +27,7 @@ DIALOG_CSS = """
 
 
 class QuitDialog(ModalScreen[str | None]):
-    """Returns "save", "discard", or None to keep editing."""
+    """Returns "save", "discard", or None to keep editing. `closing`: asked before closing a tab, not quitting."""
 
     DEFAULT_CSS = DIALOG_CSS.format(name="QuitDialog")
     BINDINGS = [
@@ -34,17 +38,18 @@ class QuitDialog(ModalScreen[str | None]):
         Binding("right,down", "app.focus_next", "Next button", show=False),
     ]
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, closing: bool = False) -> None:
         super().__init__()
         self.file_name = name
+        self.closing = closing
 
     def compose(self) -> ComposeResult:
         with Vertical():
             yield Static(Text(f"Unsaved changes in {self.file_name}"), classes="title")
-            yield Static("Save them before quitting?")
+            yield Static("Save them before closing the tab?" if self.closing else "Save them before quitting?")
             with Horizontal():
                 yield Button("Cancel  Esc", id="cancel")
-                yield Button("Quit  Q", id="discard", variant="error")
+                yield Button("Discard  Q" if self.closing else "Quit  Q", id="discard", variant="error")
                 yield Button("Save  S", id="save", variant="primary")
 
     def on_mount(self) -> None:
@@ -85,6 +90,64 @@ class FileNameDialog(ModalScreen[str | None]):
         value = event.value.strip()
         if value:
             self.dismiss(value if value.endswith(".py") else value + ".py")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class NotebookTree(DirectoryTree):
+    """Folders and .py files, without hidden ones and caches."""
+
+    def filter_paths(self, paths: Iterable[Path]) -> Iterable[Path]:
+        return [p for p in paths if not p.name.startswith(".") and p.name != "__pycache__"
+                and (p.suffix == ".py" or p.is_dir())]
+
+
+class OpenDialog(ModalScreen[str | None]):
+    """Ctrl+O: the file to open in a new tab, typed or picked from the folder's tree. Returns its path, or None.
+
+    A name relative to the folder is fine; a name that does not exist yet starts a new notebook.
+    """
+
+    DEFAULT_CSS = DIALOG_CSS.format(name="OpenDialog") + """
+    OpenDialog > Vertical { width: 80; max-width: 100%; }
+    OpenDialog NotebookTree { height: 14; max-height: 50vh; margin-bottom: 1; background: $surface; }
+    """
+    BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
+
+    def __init__(self, folder: str) -> None:
+        super().__init__()
+        self.folder = folder
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static("Open a notebook in a new tab", classes="title")
+            yield Input(self.folder.rstrip(os.sep) + os.sep, placeholder="file.py", id="path")
+            yield NotebookTree(self.folder, id="tree")
+            yield Static(Text("⏎ open · Tab to the files · a new name starts a new notebook · Esc cancel",
+                              style="dim"))
+
+    def on_mount(self) -> None:
+        path = self.query_one("#path", Input)
+        path.focus()
+        path.cursor_position = len(path.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        value = os.path.expanduser(event.value.strip())
+        if not value:
+            return
+        path = os.path.join(self.folder, value)  # an absolute name stays as it is
+        if os.path.isdir(path):  # a folder: show its files instead
+            tree = self.query_one(NotebookTree)
+            tree.path = path
+            self.folder = path
+            return
+        self.dismiss(os.path.normpath(path))
+
+    def on_directory_tree_file_selected(self, event: DirectoryTree.FileSelected) -> None:
+        event.stop()
+        self.dismiss(str(event.path))
 
     def action_cancel(self) -> None:
         self.dismiss(None)
