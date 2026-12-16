@@ -534,3 +534,30 @@ def test_inside_a_call_the_border_shows_its_parameters(nb):
         assert not other.border_subtitle
 
     drive(nb, script)
+
+
+def test_shift_f6_renames_in_every_cell_and_ctrl_z_undoes_it(nb):
+    async def script(app, pilot):
+        original = texts(app)
+        cell = app.cells()[0]
+        cell.area.focus()
+        cell.area.cursor_location = (2, 2)  # in `orders = pd.read_csv("orders.csv", …)`
+        await pilot.press("shift+f6")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert type(app.screen).__name__ == "RenameDialog"
+        await pilot.press(*"customers", "enter")  # taken: a warning first
+        await pilot.pause()
+        assert "already" in str(app.screen.query_one("#message").render())
+        app.screen.query_one("#name").value = ""
+        await pilot.press(*"sales", "enter")
+        await pilot.pause()
+        notebook = "".join(texts(app))
+        assert "sales = " in notebook and "sales.merge(" in notebook and "orders.merge" not in notebook
+        assert '"orders.csv"' in notebook  # strings stay
+        assert cell.area.cursor_location == (2, 2)
+        await pilot.press("ctrl+z")
+        await pilot.pause()
+        assert texts(app) == original
+
+    drive(nb, script)
