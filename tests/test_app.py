@@ -367,6 +367,40 @@ def test_ctrl_hash_toggles_comments(tmp_path):
         area.selection = Selection((2, 5), (2, 5))
         await pilot.press("ctrl+number_sign")  # no selection: the cursor's line
         assert area.text.endswith("\n# c = 3") and area.cursor_location == (2, 7)
+        await pilot.press("ctrl+g")  # the same where the terminal swallows Ctrl+#
+        assert area.text.endswith("\nc = 3") and area.cursor_location == (2, 5)
+
+    drive(str(tmp_path / "nb.py"), script)
+
+
+def test_comment_key_is_in_the_key_help_and_the_palette(tmp_path):
+    from textual.widgets import Footer
+    from textual.widgets._footer import FooterKey
+
+    async def script(app, pilot):
+        area = app.cells()[0].area
+        area.text = "a = 1"
+        await pilot.pause()
+        assert any(k.description == "Comment" for k in app.query(FooterKey))
+        commands = {c.title: c for c in app.get_system_commands(app.screen)}
+        commands["Comment / uncomment"].callback()
+        assert area.text == "# a = 1"
+        assert "Hide key help" in commands
+
+    drive(str(tmp_path / "nb.py"), script)
+
+
+def test_f12_hides_and_shows_the_key_help(tmp_path):
+    from textual.widgets import Footer
+
+    async def script(app, pilot):
+        footer = app.query_one(Footer)
+        assert footer.display
+        await pilot.press("f12")
+        assert not footer.display
+        assert "Show key help" in {c.title for c in app.get_system_commands(app.screen)}
+        await pilot.press("f12")
+        assert footer.display
 
     drive(str(tmp_path / "nb.py"), script)
 
