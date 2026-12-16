@@ -24,6 +24,7 @@ from textual.widgets.text_area import Selection
 
 from . import cells as cellfile
 from . import indent, pairs, rename
+from . import session as sessions
 from .client import KernelClient, KernelError, find_python
 from .calltip import CallSite, call_sites, format_call
 from .context import expr_before, lex
@@ -32,6 +33,7 @@ from .dialogs import FileNameDialog, OpenDialog, QuitDialog, RenameDialog, Repla
 from .history import (CellState, DeleteCell, History, InsertCell, JoinCells, Operation, ReplaceTexts,
                       SplitCell, join_texts, split_text)
 from .protocol import Completion, KernelGone
+from .filetree import FilePanel
 from .searchbar import SearchBar
 
 MENU_ROWS = 12
@@ -1137,6 +1139,7 @@ class PandasEdit(App):
         Binding("ctrl+z", "undo", "Undo", priority=True, show=False),
         Binding("ctrl+y,ctrl+shift+z", "redo", "Redo", priority=True, show=False),
         Binding("ctrl+o", "open", "Open", priority=True),
+        Binding("ctrl+b", "toggle_tree", "Files", priority=True),
         # Ctrl+W deletes a word in Textual's editors; Ctrl+Backspace and Alt+Backspace still do
         Binding("ctrl+w", "close_tab", "Close tab", priority=True, show=False),
         Binding("ctrl+pagedown,alt+right", "switch_tab(1)", "Next tab", priority=True, show=False),
@@ -1146,8 +1149,16 @@ class PandasEdit(App):
         Binding("escape", "close_panel", "Close panel", show=False),
     ]
 
-    def __init__(self, paths: str | list[str] | None = None, python: str | None = None) -> None:
+    TREE_MIN_WIDTH = 100  # narrower terminals start with the file tree hidden
+
+    def __init__(self, paths: str | list[str] | None = None, python: str | None = None,
+                 session: sessions.Session | None = None, remember: bool = False) -> None:
+        """`session`: the tab to show and the file tree's state, as left last time;
+        `remember`: on quitting, save the tabs for this working folder (`tallynote` without files)."""
         super().__init__()
+        self.session = session or sessions.Session()
+        self.remember = remember
+        self.cwd = os.getcwd()
         if paths is None or isinstance(paths, str):
             paths = [paths] if paths else []
         unique: list[str | None] = []
@@ -1168,6 +1179,7 @@ class PandasEdit(App):
         yield Header()
         with Vertical(id="main"):
             with Horizontal():
+                yield FilePanel(self.session.tree_root or self.cwd)
                 with Vertical(id="files"):
                     yield Tabs(*[Tab(self.tab_label(nb), id=nb.tab_id) for nb in self.notebooks], id="tabs")
                     yield ContentSwitcher(*self.notebooks, id="notebooks", initial=self.notebooks[0].id)
@@ -1179,13 +1191,31 @@ class PandasEdit(App):
 
     def on_mount(self) -> None:
         self.query_one(Tabs).can_focus = False  # the keys stay in the code; tabs switch by click or key
+        shown = self.session.tree_shown
+        self.query_one(FilePanel).display = shown if shown is not None else self.size.width >= self.TREE_MIN_WIDTH
         self.update_title()
         self.notebook.cells()[0].area.focus()
+        active = next((nb for nb in self.notebooks if self.session.active and nb.path == self.session.active), None)
+        if active is not None:
+            self.show_notebook(active)
         for nb in self.notebooks:
             self.run_worker(nb.ensure_kernel(), group="kernel")
 
     def on_unmount(self) -> None:
         self.close_kernels()
+
+    def exit(self, *args: Any, **kwargs: Any) -> None:
+        """Every way out (Ctrl+Q, Ctrl+W on the last tab, the palette) ends here, while the widgets still are."""
+        if self.remember and self.is_running:
+            self.save_session()
+        super().exit(*args, **kwargs)
+
+    def save_session(self) -> None:
+        """Remember the tabs (files that exist), the tab shown and the file tree, for this working folder."""
+        files = [nb.path for nb in self.notebooks if nb.path and os.path.isfile(nb.path)]
+        panel = self.query_one(FilePanel)
+        active = self._active.path if self._active and self._active.path in files else None
+        sessions.save(self.cwd, sessions.Session(files, active, panel.root, bool(panel.display)))
 
     def close_kernels(self) -> None:
         for nb in self.notebooks:
@@ -1294,6 +1324,24 @@ class PandasEdit(App):
         self.update_title(nb)
         if self.focused is None or not isinstance(self.focused, ChatInput):
             self.call_after_refresh(lambda: nb.focus_area().focus() if nb is self._active else None)
+
+    def action_toggle_tree(self) -> None:
+        """Ctrl+B: show the file tree and go into it; from inside the tree, hide it and go back to the code."""
+        panel = self.query_one(FilePanel)
+        inside = self.focused is not None and panel in self.focused.ancestors
+        if panel.display and inside:
+            panel.display = False
+            self.notebook.focus_area().focus()
+        else:
+            panel.display = True
+            panel.tree.focus()
+
+    def action_leave_tree(self) -> None:
+        """Esc in the tree: back to the code, the tree stays."""
+        self.notebook.focus_area().focus()
+
+    def action_tree_up(self) -> None:
+        self.query_one(FilePanel).go_up()
 
     def action_switch_tab(self, delta: int) -> None:
         if len(self.notebooks) < 2:
@@ -2172,7 +2220,9 @@ def main() -> None:
     if args.keys:
         KeyProbe().run()
         return
-    app = PandasEdit(args.files, args.python)
+    restored = None if args.files else sessions.load(os.getcwd())
+    app = PandasEdit(args.files or (restored.files if restored else []), args.python,
+                     session=restored, remember=True)
     try:
         app.run()
     finally:

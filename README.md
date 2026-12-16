@@ -250,6 +250,19 @@ unsaved changes; on the last tab it quits. Quitting asks about each tab with
 unsaved changes in turn. Many tabs scroll sideways; two files of the same name show
 their folder.
 
+**The file tree** on the left lists folders and `.py` files, starting from the
+working folder. Ctrl+B goes into it (and, from inside, hides it); Esc goes back to
+the code. Enter opens a folder or opens a file in a tab. Backspace, or a click on
+the `▲ ..` line at the top, goes up to the parent folder. It starts hidden on
+terminals narrower than 100 columns.
+
+**Tabs are remembered per working folder.** On quitting, tallynote notes the files
+open there, the tab shown and the file tree's folder, in
+`$XDG_STATE_HOME/tallynote/sessions.json` (default `~/.local/state`). `tallynote`
+without files then reopens them; files that are gone are left out, and untitled
+notebooks are not kept. Only the files come back, not outputs or variables: every
+tab starts a new kernel. Naming files on the command line opens just those.
+
 ## Undo
 
 Each cell keeps its own history of typing, up to 50 steps. Deleting or
@@ -297,6 +310,7 @@ The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
 | in the find field: → at the end, ← at the start | next / previous mode: text, match case, whole word, regex (`\1` in the replacement) |
 | Ctrl+S, Ctrl+Q | save (asks for a name if untitled), quit (asks first about each tab with unsaved changes) |
 | Ctrl+O, Ctrl+W | open a file in a new tab, close the tab (Ctrl+Backspace still deletes a word) |
+| Ctrl+B | into the file tree, or from it hide it; in the tree: Enter opens, Backspace goes up, Esc back to the code |
 | Ctrl+PgDn / Alt+→, Ctrl+PgUp / Alt+← | next, previous tab |
 
 Typing the `:` of `else:`, `elif …:`, `except …:` or `finally:` moves the line under
@@ -324,6 +338,7 @@ fallback key.
 | `history.py` | undo/redo of cell operations, by stable cell id |
 | `rename.py` | renaming a name across cells, by Jedi's references |
 | `search.py`, `searchbar.py` | matching and replacing across cells; the find bar |
+| `filetree.py`, `session.py` | the file tree on the left; the tabs remembered per working folder |
 | `client.py` | editor side: picks the interpreter, starts the kernel, sends requests |
 | `protocol.py` | length-prefixed JSON over the kernel's pipes; standard library only |
 | `service.py` | kernel side: the request loop (run, complete, census, why) |
