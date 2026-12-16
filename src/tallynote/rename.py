@@ -62,7 +62,9 @@ def _is_own_alias(ref) -> bool:
 
 def find(texts: list[str], cell: int, line: int, column: int) -> Target:
     """What renaming the name at (line, column) of cell `cell` would change."""
-    import jedi
+    from .jedicache import load
+
+    jedi = load()
 
     source = texts[cell].split("\n")[line] if line < len(texts[cell].split("\n")) else ""
     start = column
@@ -108,7 +110,9 @@ def check_name(new: str, old: str) -> str | None:
 
 def in_use(texts: list[str], name: str) -> bool:
     """Whether `name` already names something in the notebook: renaming onto it could change what code means."""
-    import jedi
+    from .jedicache import load
+
+    jedi = load()
 
     code, _ = _join(texts)
     try:

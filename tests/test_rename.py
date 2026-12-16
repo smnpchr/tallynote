@@ -56,3 +56,29 @@ def test_the_cursor_stays_with_its_text():
     assert rename.moved_column(target, "o", 2, 1, 12) == 7  # end of the name: end of the new one
     assert rename.moved_column(target, "o", 2, 1, 14) == 9  # after it: shifted
     assert rename.moved_column(target, "o", 2, 1, 6) == 6  # at its start
+
+
+def test_a_broken_file_in_jedis_cache_is_parsed_again(tmp_path, monkeypatch):
+    # A kernel killed while Jedi writes its cache leaves an empty pickle behind (issue 6).
+    import jedi
+    from parso import cache
+
+    monkeypatch.setattr(jedi.settings, "cache_directory", str(tmp_path))
+    kept = dict(cache.parser_cache)  # parsed in memory: dropped so the files on disk are read
+    cache.parser_cache.clear()
+    try:
+        _rename_with_a_broken_cache(tmp_path, cache)
+    finally:
+        cache.parser_cache.clear()
+        cache.parser_cache.update(kept)
+
+
+def _rename_with_a_broken_cache(tmp_path, cache):
+    assert renamed(1, 1, 5, "head")[1].startswith("def top(frame, n=3):\n    head =")
+    pickles = list(tmp_path.rglob("*.pkl"))
+    assert pickles
+    for p in pickles:
+        p.write_bytes(b"")
+    cache.parser_cache.clear()
+    assert renamed(1, 1, 5, "head")[1].startswith("def top(frame, n=3):\n    head =")
+    assert all(p.stat().st_size > 0 for p in pickles)

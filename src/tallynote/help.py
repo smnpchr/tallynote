@@ -151,7 +151,9 @@ def _cut(doc: str) -> str:
 
 def _jedi(text: str, namespace: dict[str, Any], line: int, column: int) -> dict[str, Any] | None:
     try:
-        import jedi
+        from .jedicache import load
+
+        jedi = load()
 
         names = jedi.Interpreter(text, [namespace]).help(line + 1, column)
     except Exception:  # noqa: BLE001
