@@ -204,6 +204,15 @@ class Service:
                                "display.max_columns", 200):
             return df.head(rows).to_string()
 
+    def copy_text(self, key: Any, rows: int) -> dict[str, Any] | None:
+        """A cell's output table for the clipboard: tab-separated, so it pastes into a spreadsheet.
+
+        At most `rows` rows; None if the kernel no longer has the table."""
+        df = self.shown.get(key)
+        if df is None:
+            return None
+        return {"text": df.head(rows).to_csv(sep="\t"), "rows": min(rows, len(df)), "total": len(df)}
+
     def why(self, expr: str, sources: list[str]) -> dict[str, Any]:
         if self.resolver is None:
             return {"error": f"pandas is not available in this kernel: {self.pandas_error}"}
@@ -265,6 +274,7 @@ def main(proto_in: BinaryIO, proto_out: BinaryIO) -> None:
         "inspect": service.inspect,
         "rows": service.rows,
         "shown_text": service.shown_text,
+        "copy_text": service.copy_text,
         "help": service.help,
         "signatures": service.signatures,
         "schemas": service.schemas,

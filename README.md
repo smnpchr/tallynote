@@ -294,6 +294,8 @@ The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
 | in an output table: ↑ ↓, PgUp PgDn, Home End | move the row cursor (the window follows), first / last row |
 | in an output table: ← → | shift the columns shown by one, when the table is wider than the output; the index stays |
 | in an output table: Ctrl+↑ / Esc, Ctrl+↓ | back to the code, on to the next cell |
+| Ctrl+T | copy the cell's whole output: printed text, the error, and a table in full (up to 100,000 rows) tab-separated, so it pastes into a spreadsheet as columns ("Copy cell output" in the palette) |
+| mouse drag over output, Ctrl+C | select any part of an output, as shown, and copy it (Shift+drag still selects with the terminal's own selection) |
 | in the quit dialog: ← → ↑ ↓, Enter | choose a button, press it |
 | F1 | help: signature and docstring of what is under the cursor, or of the call it is in; F1 again scrolls the panel, Esc closes it |
 | F2 | census of the frame under the cursor (otherwise all frames) |
