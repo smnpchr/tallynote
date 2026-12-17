@@ -605,3 +605,21 @@ def test_a_running_cell_shows_its_output_before_it_ends(nb):
         assert cell.outcome["stdout"] == "started\n" and cell.live == ""
 
     drive(nb, script)
+
+
+def test_a_maximized_cell_fills_the_height_above_the_footer(nb):
+    async def script(app, pilot):
+        await pilot.pause()
+        area = app.focused
+        assert type(area).__name__ == "CodeArea"
+        app.screen.maximize(area)
+        await pilot.pause()
+        footer = app.screen.query_one("Footer")
+        assert area.region.y == 0
+        assert area.region.bottom == footer.region.y
+        assert area.region.width == app.screen.size.width
+        app.screen.minimize()
+        await pilot.pause()
+        assert area.region.height <= 30
+
+    drive(nb, script)

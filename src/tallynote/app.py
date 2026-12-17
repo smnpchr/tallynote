@@ -616,6 +616,8 @@ class Cell(Vertical):
     Cell > .header { height: 1; color: $text-muted; }
     Cell CodeArea { height: auto; max-height: 30; border: tall $panel-lighten-1; }
     Cell CodeArea:focus { border: tall $accent; }
+    /* Maximized (Textual's maximize), the editor takes all the height above the footer, not its 30-line cap */
+    Cell CodeArea.-maximized { height: 1fr; max-height: 100%; }
     Cell > .output { height: auto; padding: 0 1 0 2; }
     Cell.running > .header { color: $warning; }
     Cell.error > .header { color: $error; }
