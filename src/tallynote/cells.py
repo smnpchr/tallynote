@@ -54,3 +54,21 @@ def _trim(lines: list[str]) -> str:
     while lines and not lines[-1].strip():
         lines = lines[:-1]
     return "\n".join(lines)
+
+
+def code_starts(text: str) -> list[int]:
+    """For each cell `parse` gives, the 0-based line of the file its code starts at."""
+    starts: list[int] = []
+    first: int | None = None  # the first line with text in the cell being read
+    begin = 0  # the cell's first line
+    seen_marker = False
+    for i, line in enumerate(text.splitlines()):
+        if MARKER.match(line):
+            if seen_marker or first is not None:
+                starts.append(first if first is not None else begin)
+            first, begin, seen_marker = None, i + 1, True
+        elif first is None and line.strip():
+            first = i
+    if seen_marker or first is not None:
+        starts.append(first if first is not None else begin)
+    return starts or [0]
