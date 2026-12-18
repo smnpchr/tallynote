@@ -623,3 +623,57 @@ def test_a_maximized_cell_fills_the_height_above_the_footer(nb):
         assert area.region.height <= 30
 
     drive(nb, script)
+
+
+def test_ctrl_t_copies_a_cells_output(nb):
+    """Printed output and the table in full, tab-separated, go to the clipboard."""
+
+    async def script(app, pilot):
+        await pilot.press("ctrl+j")
+        assert await wait_for(pilot, lambda: app.cells()[0].count == 1)
+        await pilot.press("ctrl+n", *'print("hi"); orders', "ctrl+j")
+        cell = app.cells()[1]
+        assert await wait_for(pilot, lambda: cell.count is not None)
+        cell.area.focus()
+        await pilot.press("ctrl+t")
+        assert await wait_for(pilot, lambda: app.clipboard.startswith("hi\n"))
+        lines = app.clipboard.split("\n")
+        assert "\t" in lines[1] and "order_id" in lines[1]
+        assert len(lines) == 2 + 5000  # the header, then every row, not just the window shown
+        await pilot.press("ctrl+n", "x", "=", "1")  # no output yet
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+        assert app.clipboard.startswith("hi\n")
+
+    drive(nb, script)
+
+
+def test_output_can_be_selected_with_the_mouse(nb):
+    from textual.content import Content
+    from textual.selection import Selection
+
+    async def script(app, pilot):
+        cell = app.cells()[0]
+        cell.area.load_text('print("alpha beta")')
+        await pilot.press("ctrl+j")
+        assert await wait_for(pilot, lambda: cell.count is not None)
+        await pilot.pause()
+        out = cell.output
+        assert isinstance(out.visual, Content) and "alpha beta" in str(out.visual)
+        out.screen.selections = {out: Selection(None, None)}  # as a drag over all of it leaves it
+        assert out.screen.get_selected_text() == "alpha beta"
+        cell.area.focus()
+        await pilot.press("ctrl+c")
+        assert app.clipboard == "alpha beta"
+
+    drive(nb, script)
+
+
+def test_output_copy_text_of_an_error_and_a_window():
+    from tallynote.app import output_copy_text
+
+    assert output_copy_text(None) == ""
+    assert output_copy_text({"stdout": "a\r50%\r100%\n", "error": "Boom\n"}) == "100%\nBoom"
+    frame = {"type": "frame", "index_names": [""], "columns": ["x", "y"], "rows": [["0", "1", "2"]]}
+    assert output_copy_text({"display": frame}) == "\tx\ty\n0\t1\t2"
+    assert output_copy_text({"display": {"type": "text", "text": "42"}}) == "42"

@@ -17,12 +17,14 @@ from textual import events
 from textual.app import App, ComposeResult, SystemCommand
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
+from textual.content import Content
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import ContentSwitcher, Footer, Header, Static, Tab, Tabs, TextArea
 from textual.widgets.text_area import Selection
 
 from . import cells as cellfile
+from . import clipboard
 from . import indent, pairs, rename
 from . import session as sessions
 from .client import KernelClient, KernelError, find_python
@@ -193,6 +195,12 @@ class CodeArea(TextArea):
 
     def on_mouse_down(self) -> None:
         self._cutting = False
+
+    def action_copy(self) -> None:
+        """Ctrl+C: what the mouse selected in an output, if anything is; else the code selected here."""
+        if copy_mouse_selection(self.app):
+            return
+        super().action_copy()
 
     def action_toggle_comment(self) -> None:
         """Ctrl+G or Ctrl+# comments out the cursor's line or the selected lines, or uncomments them."""
@@ -424,6 +432,36 @@ class CodeArea(TextArea):
         self.notebook.last_area = self  # where chat code goes
 
 
+def copy_mouse_selection(app: App) -> bool:
+    """Copy what the mouse selected on the screen (cell output, headers); False if nothing is."""
+    text = app.screen.get_selected_text()
+    if not text:
+        return False
+    app.copy_to_clipboard(text)
+    app.notify(f"Copied {len(text):,} characters")
+    return True
+
+
+def selectable(renderable: Any, console: Any, width: int) -> Any:
+    """`renderable` drawn at `width`, as styled text: the mouse can select it and Ctrl+C copy it.
+
+    Textual selects text only in Text and Content, not in other Rich renderables such as
+    tables; drawn once to lines, everything the output shows can be selected. Without a
+    width yet (before layout), the renderable is kept as it is."""
+    if width <= 0:
+        return renderable
+    lines = console.render_lines(renderable, console.options.update_width(width), pad=False, new_lines=False)
+    text = Text()
+    for i, line in enumerate(lines):
+        if i:
+            text.append("\n")
+        for segment in line:
+            if not segment.control:
+                text.append(segment.text, segment.style)
+    text.rstrip()
+    return Content.from_rich_text(text, console=console)
+
+
 class Output(Static):
     """A cell's output. A table longer than its window scrolls: Ctrl+↓ in the code enters it.
 
@@ -445,7 +483,13 @@ class Output(Static):
         Binding("right", "columns(1)", show=False),
         Binding("escape,ctrl+up", "leave", show=False),
         Binding("ctrl+down", "app.focus_cell(1)", show=False),
+        Binding("ctrl+c,super+c", "copy", show=False),
     ]
+
+    def action_copy(self) -> None:
+        """Ctrl+C in a table: what the mouse selected; else the whole output, as Ctrl+T copies it."""
+        if not copy_mouse_selection(self.app):
+            self.app.run_action("copy_output")
 
     def __init__(self) -> None:
         super().__init__(classes="output")
@@ -503,11 +547,10 @@ class Output(Static):
         elif display is not None:
             parts.append(render_display(display))
         self.can_focus = self.scrollable  # columns that fit depend on the width: asked again on resize
-        self.update(Group(*parts) if parts else "")
+        self.update(selectable(Group(*parts), self.app.console, self.content_size.width) if parts else "")
 
     def on_resize(self) -> None:
-        if self.frame is not None:
-            self.redraw()
+        self.redraw()  # tables lay out their columns, and output is made selectable, for the width
 
     def position(self) -> Text | None:
         if not self.scrollable:
@@ -690,6 +733,31 @@ class Cell(Vertical):
 
 
 LIVE_LINES = 200  # a running cell shows its last lines; all of them once it ends
+COPY_ROWS = 100_000  # rows of an output table that Ctrl+T copies
+
+
+def output_copy_text(outcome: dict | None, table: str | None = None) -> str:
+    """What Ctrl+T copies of a finished cell: printed output, the error, then its value.
+
+    `table`: the value's table, tab-separated, if the kernel still has it; else the window
+    of rows the cell shows, tab-separated too."""
+    if not outcome:
+        return ""
+    parts = []
+    if outcome.get("stdout"):
+        parts.append(terminal_text(outcome["stdout"]).rstrip("\n"))
+    if outcome.get("error"):
+        parts.append(outcome["error"].rstrip("\n"))
+    d = outcome.get("display")
+    if d and not outcome.get("error"):
+        if table:
+            parts.append(table.rstrip("\n"))
+        elif d.get("type") == "frame":
+            rows = [[*d["index_names"], *d["columns"]], *d["rows"]]
+            parts.append("\n".join("\t".join(str(v) for v in r) for r in rows))
+        elif d.get("type") == "text":
+            parts.append(str(d["text"]).rstrip("\n"))
+    return "\n".join(parts)
 
 
 def terminal_text(text: str) -> str:
@@ -1174,6 +1242,7 @@ class PandasEdit(App):
         Binding("ctrl+w", "close_tab", "Close tab", priority=True, show=False),
         Binding("ctrl+pagedown,alt+right", "switch_tab(1)", "Next tab", priority=True, show=False),
         Binding("ctrl+pageup,alt+left", "switch_tab(-1)", "Previous tab", priority=True, show=False),
+        Binding("ctrl+t", "copy_output", "Copy output", priority=True),
         Binding("ctrl+s", "save", "Save", priority=True),
         Binding("ctrl+q", "quit", "Quit", priority=True),
         Binding("f12", "toggle_keys", "Keys", priority=True, show=False),
@@ -1841,6 +1910,8 @@ class PandasEdit(App):
     def get_system_commands(self, screen):  # the command palette, Ctrl+P
         yield from super().get_system_commands(screen)
         nb = self.notebook
+        yield SystemCommand("Copy cell output", "Ctrl+T: all the output of the cell being edited, to the "
+                            "clipboard; a table as tab-separated rows", self.action_copy_output)
         yield SystemCommand("Open file", "Ctrl+O: a notebook in a new tab, with its own kernel", self.action_open)
         yield SystemCommand("Close tab", f"Ctrl+W: close {nb.name} and stop its kernel", self.action_close_tab)
         for other in self.notebooks:
@@ -2204,6 +2275,41 @@ class PandasEdit(App):
                     table = None
             output = output_text(cell.outcome, table)
         return build_context(schemas, nb.sources(), cells.index(cell), error, budget_tokens, output)
+
+    def copy_to_clipboard(self, text: str) -> None:
+        """Textual's copy (OSC 52, which Windows Terminal honours), and on Windows also the clipboard
+        itself: the classic console window, where PowerShell opens by default, ignores OSC 52."""
+        super().copy_to_clipboard(text)
+        clipboard.set_text(text)
+
+    async def action_copy_output(self) -> None:
+        """Ctrl+T: the output of the cell being edited, all of it, to the clipboard.
+
+        Printed output and the error as they are; a table in full (up to COPY_ROWS rows) as
+        tab-separated values, so it pastes into a spreadsheet as columns. While the cell runs,
+        what it has printed so far."""
+        nb = self.notebook
+        cell = self._chat_cell(nb)
+        table = None
+        if cell.has_class("running"):
+            text = terminal_text(cell.live).rstrip("\n")
+        else:
+            display = (cell.outcome or {}).get("display") or {}
+            if display.get("type") == "frame" and nb.kernel.alive and not nb.cell_running:
+                try:
+                    table = await asyncio.to_thread(nb.kernel.request, "copy_text", key=cell.uid, rows=COPY_ROWS)
+                except (KernelError, KernelGone):
+                    table = None
+            text = output_copy_text(cell.outcome, table and table["text"])
+        if not text:
+            self.notify("This cell has no output to copy")
+            return
+        self.copy_to_clipboard(text)
+        lines = text.count("\n") + 1
+        note = f"Copied the output: {lines:,} line{'s' if lines != 1 else ''}"
+        if table and table["rows"] < table["total"]:
+            note += f" (the first {table['rows']:,} of {table['total']:,} rows)"
+        self.notify(note)
 
     def action_chat_copy(self, n: int) -> None:
         """"▸ copy" under a reply: the whole reply to the clipboard."""
