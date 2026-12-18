@@ -231,6 +231,16 @@ of one (`import pandas as pd`) is. If the new name is already used in the notebo
 dialog says so first; Enter again renames anyway. Ctrl+Z undoes the whole rename. The
 kernel still knows the old name until the cells run again.
 
+## Go to definition (Ctrl+click, Ctrl+L)
+
+Ctrl+click on a name, or Ctrl+L with the cursor in it, goes to where it is defined
+and selects it there: a function, class or variable in another cell of the notebook,
+or in a `.py` file of yours that the notebook imports (`from shop import load`), which
+opens in a tab of its own, or shows its tab if it is open. Imports are followed to the
+definition itself, not to the import line. For a name from an installed library or
+Python itself (`read_csv`, `print`), the message names the module and file instead.
+As with renaming, Jedi reads the code without running it.
+
 ## Several files (Ctrl+O)
 
 Each open file has a tab above the cells. `tallynote a.py b.py` opens both; Ctrl+O
@@ -302,6 +312,7 @@ The command palette (Ctrl+P) also offers "Undo/Redo <operation>" at any time.
 | F3 | why is this expression empty |
 | F6 | chat with a model about the notebook; F6 again goes back to the code and into the chat |
 | Shift+F6 | rename the name at the cursor in every cell |
+| Ctrl+click, Ctrl+L | go to the definition of the name clicked, or at the cursor |
 | F7, Shift+F7 | insert the latest chat reply's code as cells below, replace the cell with it |
 | Ctrl+N, F8 | new cell below, delete cell |
 | F9, F10 | split the cell at the cursor, join the cell below into this one |

@@ -25,7 +25,7 @@ from textual.widgets.text_area import Selection
 
 from . import cells as cellfile
 from . import clipboard
-from . import indent, pairs, rename
+from . import goto, indent, pairs, rename
 from . import session as sessions
 from .client import KernelClient, KernelError, find_python
 from .calltip import CallSite, call_sites, format_call
@@ -195,6 +195,17 @@ class CodeArea(TextArea):
 
     def on_mouse_down(self) -> None:
         self._cutting = False
+
+    async def _on_mouse_down(self, event: events.MouseDown) -> None:
+        """Ctrl+click goes to the definition of the name clicked; any other click places the cursor."""
+        if event.ctrl and event.button == 1:
+            event.stop()
+            event.prevent_default()
+            self.focus()
+            self.selection = Selection.cursor(self.get_target_document_location(event))
+            self.app.action_goto_definition()  # type: ignore[attr-defined]
+            return
+        await super()._on_mouse_down(event)
 
     def action_copy(self) -> None:
         """Ctrl+C: what the mouse selected in an output, if anything is; else the code selected here."""
@@ -1224,6 +1235,7 @@ class PandasEdit(App):
         Binding("f3", "why", "Why empty", priority=True),
         Binding("f6", "chat", "Chat", priority=True),
         Binding("shift+f6", "rename", "Rename", priority=True, show=False),
+        Binding("ctrl+l", "goto_definition", "Go to definition", priority=True, show=False),
         Binding("f7", "chat_insert(-1)", "Insert chat code", priority=True, show=False),
         Binding("shift+f7", "chat_replace(-1)", "Replace cell with chat code", priority=True, show=False),
         Binding("ctrl+n", "new_cell", "New cell", priority=True),
@@ -1956,6 +1968,8 @@ class PandasEdit(App):
         if self.current() is not None:
             yield SystemCommand("Rename", "Shift+F6: the variable, function, class or parameter at the cursor, "
                                 "in every cell", self.action_rename)
+            yield SystemCommand("Go to definition", "Ctrl+click or Ctrl+L: where the name at the cursor "
+                                "is defined, in this notebook or in a file of yours", self.action_goto_definition)
             yield SystemCommand("Split cell at cursor", "F9", self.action_split_cell)
             yield SystemCommand("Join with the cell below", "F10", self.action_join_cell)
         if nb.history.redo_stack:
@@ -1975,6 +1989,65 @@ class PandasEdit(App):
         for nb in self.notebooks:
             for c in nb.cells():
                 c.area.show_line_numbers = CodeArea.line_numbers
+
+    def action_goto_definition(self) -> None:
+        """Ctrl+click or Ctrl+L: to where the name at the cursor is defined."""
+        area = self.focused if isinstance(self.focused, CodeArea) else None
+        if area is None:
+            return
+        self.query_one(CompletionMenu).hide()
+        self.run_worker(self._goto_definition(area), group="goto", exclusive=True)
+
+    async def _goto_definition(self, area: CodeArea) -> None:
+        """In the same file: select the name where it is defined. In another file of the user's: open it
+        in a tab (or show its tab) and do the same there. In a library: say which one."""
+        nb = area.notebook
+        texts, before = nb.sources(), nb.snapshot()
+        index = nb.cells().index(area.cell)
+        row, col = area.cursor_location
+        found = await asyncio.to_thread(goto.find, texts, index, row, col, nb.path)
+        if found.error:
+            self.notify(f"Cannot go to the definition: {found.error}", severity="warning")
+            return
+        if nb.snapshot() != before or nb.closed:
+            return  # typed on, or closed, while Jedi was looking
+        if found.place is not None:
+            self.show_definition(nb, found.place, found.name)
+        elif found.path is not None:
+            target = await self.open_path(found.path)
+            if target is None:
+                return
+            place = None
+            try:
+                with open(found.path, encoding="utf-8") as f:
+                    place = goto.place_in_file(f.read(), found.line, found.column)
+            except (OSError, UnicodeDecodeError):
+                pass
+            texts = target.sources()
+            if place is None or not goto.at(texts, place, found.name):
+                place = goto.search(texts, found.name)  # changed since it was saved: look by its text
+            if place is None:
+                self.notify(f"{found.name} is no longer defined in {target.name}", severity="warning")
+                return
+            self.show_definition(target, place, found.name)
+        else:
+            self.notify(f"{found.name} is defined in {found.where}")
+
+    def show_definition(self, nb: Notebook, place: goto.Place, name: str) -> None:
+        """Select `name` at `place` of `nb`, which is shown."""
+        cells = nb.cells()
+        if place.cell >= len(cells):
+            return
+        cell = cells[place.cell]
+        area = cell.area
+        area.focus()
+        area.selection = Selection((place.line, place.column), (place.line, place.column + len(name)))
+
+        def reveal() -> None:
+            area.scroll_cursor_visible()
+            cell.scroll_visible(animate=False)
+
+        self.call_after_refresh(reveal)
 
     def action_rename(self) -> None:
         """Shift+F6: rename the name at the cursor wherever it means the same thing, in every cell."""
